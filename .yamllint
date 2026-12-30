@@ -1,0 +1,8 @@
+---
+extends: default
+rules:
+  document-start: disable
+  line-length: {max: 120}
+  truthy: {check-keys: false}
+  # Dependabot writes version comments with one space.
+  comments: {min-spaces-from-content: 1}

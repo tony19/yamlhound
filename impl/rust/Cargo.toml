@@ -1,0 +1,19 @@
+[package]
+name = "yamlhound"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "A fast YAML linter, compatible with yamllint"
+repository = "https://github.com/tony19/yamlhound"
+publish = false
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+overflow-checks = true
+strip = true

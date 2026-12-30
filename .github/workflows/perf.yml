@@ -1,0 +1,35 @@
+name: Performance
+on:
+  pull_request:
+    paths: ['impl/**', 'bench/**', '.github/workflows/perf.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    # Times the pull request against its base on one machine, taking turns.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - run: cargo build --locked --release
+        working-directory: impl/rust
+      - run: cargo build --locked --release
+        working-directory: base/impl/rust
+      - run: >-
+          python3 bench/compare.py
+          --base base/impl/rust/target/release/yamlhound
+          --head impl/rust/target/release/yamlhound
+          --summary "$GITHUB_STEP_SUMMARY"
