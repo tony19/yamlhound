@@ -174,12 +174,14 @@ impl<'a> TokenRule<'a> for TruthyRule<'_> {
         if !self.options.check_keys && view.prev_is(const { Kinds::of(&[Kind::Key]) }) {
             return Ok(());
         }
-        let Some(value) = view.untagged_plain_scalar() else {
+        if !view.is_untagged_plain() {
             return Ok(());
-        };
+        }
         let is_1_2 = *self.fixed_is_1_2.get_or_insert(self.is_1_2);
+        // Text on several lines has spaces or line breaks, so it is never one of these.
+        let value = &view.src.bytes[token.start.at()..token.end.at()];
         let allowed = &self.options.allowed_values;
-        if is_truthy(&value, is_1_2) && !allowed.iter().any(|a| **a == *value) {
+        if is_truthy(value, is_1_2) && !allowed.iter().any(|a| a == value) {
             let allowed = allowed.join(&b", "[..]);
             let text = [&b"truthy value should be one of ["[..], &allowed, b"]"];
             report.add_at(token.start, text);

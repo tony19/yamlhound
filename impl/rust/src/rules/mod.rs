@@ -252,10 +252,13 @@ impl<'a> View<'a> {
         self.next.is_some_and(|t| kinds.contains(t.kind))
     }
 
-    /// A plain scalar without a tag.
+    /// At a plain scalar without a tag.
+    fn is_untagged_plain(&self) -> bool {
+        self.token.is_plain_scalar() && !self.prev_is(const { Kinds::of(&[Kind::Tag]) })
+    }
+
     fn untagged_plain_scalar(&self) -> Option<Cow<'a, [u8]>> {
-        (self.token.is_plain_scalar() && !self.prev_is(Kinds::of(&[Kind::Tag])))
-            .then(|| self.value_of(self.token))
+        self.is_untagged_plain().then(|| self.value_of(self.token))
     }
 }
 
@@ -306,6 +309,12 @@ pub struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
+    /// Whether it is empty, the first, or the last without a line break.
+    pub fn is_special(&self) -> bool {
+        let end = self.src.bytes.len() - 1;
+        self.start == self.end || self.start == 0 || self.end >= end
+    }
+
     pub fn content(&self) -> &'a [u8] {
         &self.src.bytes[self.start..self.end]
     }
@@ -329,6 +338,12 @@ pub trait CommentRule {
 }
 
 pub trait LineRule {
+    /// Whether it can report something for a line that isn't special. See
+    /// `Line::is_special`.
+    fn checks_all_lines(&self) -> bool {
+        false
+    }
+
     fn check(&self, line: &Line, report: &mut Report) -> Outcome;
 }
 

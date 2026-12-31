@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 
+use crate::search;
 use crate::steps;
 use crate::text::{self, BOM};
 use crate::token::{Kind, Mark, Style, Token};
@@ -38,6 +39,9 @@ pub const MAX_DIGITS: usize = 4300;
 
 /// The longest a key can be on one line, in code points.
 const MAX_KEY_LENGTH: u32 = 1024;
+
+/// `memchr` finds up to three different bytes, so it isn't for all that is scanned.
+const USES_MEMCHR: bool = cfg!(feature = "memchr");
 
 /// Bytes that end a fast loop.
 type Stops = [bool; 256];
@@ -156,6 +160,42 @@ impl<'a> Source<'a> {
             .iter()
             .position(|&b| stops[usize::from(b)])
             .unwrap_or(rest.len())
+    }
+
+    /// Like `find`, but passes over characters that aren't ASCII or a line break. Also
+    /// returns whether everything before the place is ASCII.
+    #[inline(always)]
+    fn find_stop(&self, at: usize, stops: &Stops) -> (usize, bool) {
+        let end = self.find(at, stops);
+        if self.byte(end) < 0x80 {
+            (end, true)
+        } else {
+            (self.pass_characters(end, stops), false)
+        }
+    }
+
+    /// Goes on byte by byte. Searching again after each one would take longer.
+    #[inline(never)]
+    fn pass_characters(&self, mut at: usize, stops: &Stops) -> usize {
+        loop {
+            let byte = self.byte(at);
+            let is_stop = if byte < 0x80 {
+                stops[usize::from(byte)]
+            } else {
+                self.line_break(at) > 0
+            };
+            if is_stop {
+                return at;
+            }
+            at += 1;
+        }
+    }
+
+    /// The next `wanted` or line end from `at` on, and whether everything before it is
+    /// ASCII. Not for compat, where other characters end a line too.
+    fn find_or_line_end(&self, at: usize, wanted: u8) -> (usize, bool) {
+        let end = search::find_any(self.text(), at, [b'\n', b'\r', wanted]);
+        (end, self.bytes[at..end].is_ascii())
     }
 
     pub fn starts_with_bom(&self, at: usize) -> bool {
@@ -402,9 +442,13 @@ impl<'a> Scanner<'a> {
     }
 
     fn skip_line(&mut self) -> Result<()> {
+        if USES_MEMCHR && !self.src.compat {
+            let (end, is_ascii) = self.src.find_or_line_end(self.pos, b'\n');
+            return self.skip_to(end, is_ascii);
+        }
         let find = |at| {
             let is_wanted = |b| (b == 0) | (b == b'\n') | (b == b'\r') | (b >= 0x80);
-            text::find_byte(self.src.bytes, at, is_wanted)
+            search::find_byte(self.src.bytes, at, is_wanted)
         };
         let mut end = find(self.pos);
         let is_ascii = self.src.byte(end) < 0x80;
@@ -1220,11 +1264,11 @@ impl<'a> Scanner<'a> {
         token.empty = true;
         self.skip(1);
         loop {
-            let mut end = self.src.find(self.pos, stops);
-            let is_ascii = self.src.byte(end) < 0x80;
-            while self.src.byte(end) >= 0x80 && self.src.line_break(end) == 0 {
-                end = self.src.find(end + 1, stops);
-            }
+            let (end, is_ascii) = if USES_MEMCHR && !double && !self.src.compat {
+                self.src.find_or_line_end(self.pos, b'\'')
+            } else {
+                self.src.find_stop(self.pos, stops)
+            };
             if end > self.pos {
                 self.skip_to(end, is_ascii)?;
                 token.empty = false;
@@ -1349,7 +1393,9 @@ impl<'a> Scanner<'a> {
         let mut is_ascii = true;
         let mut end = self.pos;
         loop {
-            end = self.src.find(end, stops);
+            let part_is_ascii;
+            (end, part_is_ascii) = self.src.find_stop(end, stops);
+            is_ascii &= part_is_ascii;
             match self.src.byte(end) {
                 b' ' if !stops[usize::from(self.src.byte(end + 1))] => {}
                 b':' => {
@@ -1362,12 +1408,6 @@ impl<'a> Scanner<'a> {
                 }
                 b'#' => {}
                 b'?' if !self.src.compat => {}
-                0x80.. => {
-                    if self.src.line_break(end) > 0 {
-                        break;
-                    }
-                    is_ascii = false;
-                }
                 _ => break,
             }
             end += 1;

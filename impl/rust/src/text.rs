@@ -2,6 +2,7 @@
 //! which only YAML escapes and undecodable paths produce, is three bytes like
 //! any other code point of its size ("WTF-8").
 
+use crate::search;
 use crate::unicode;
 
 pub const BOM: &[u8] = "\u{feff}".as_bytes();
@@ -54,27 +55,6 @@ pub fn char_count(text: &[u8]) -> usize {
 pub fn char_offset(text: &[u8], n: usize) -> usize {
     let mut starts = (0..text.len()).filter(|&i| text[i] & 0xc0 != 0x80);
     starts.nth(n).unwrap_or(text.len())
-}
-
-pub fn find(text: &[u8], wanted: &[u8]) -> Option<usize> {
-    text.windows(wanted.len()).position(|w| w == wanted)
-}
-
-/// The place of the first byte from `at` on that is `wanted`, or the length.
-///
-/// Tests 16 bytes at once, in a way that the compiler can turn into vector code. For
-/// that, `wanted` must not branch: it needs `|` and `&` instead of `||` and `&&`.
-#[inline(always)]
-pub fn find_byte(text: &[u8], mut at: usize, wanted: impl Fn(u8) -> bool) -> usize {
-    let (groups, _) = text[at..].as_chunks::<16>();
-    for group in groups {
-        if group.iter().fold(false, |found, &b| found | wanted(b)) {
-            break;
-        }
-        at += group.len();
-    }
-    let rest = &text[at..];
-    at + rest.iter().position(|&b| wanted(b)).unwrap_or(rest.len())
 }
 
 /// How many spaces the text starts with. Tests 8 at once, because lines are often
@@ -182,7 +162,7 @@ fn push_surrogates(out: &mut Vec<u8>, text: &[u8], write: impl Fn(&mut Vec<u8>, 
     let mut done = 0;
     let mut at = 0;
     loop {
-        at = find_byte(text, at, |b| b == 0xed);
+        at = search::find_one(text, at, 0xed);
         if at == text.len() {
             break;
         }
@@ -231,7 +211,7 @@ pub fn first_forbidden(text: &[u8], fixed: bool) -> Option<(usize, u32)> {
         let is_space = (b == b'\t') | (b == b'\n') | (b == b'\r');
         (b < 0x20) & !is_space | (b >= 0x7f)
     };
-    let mut at = find_byte(text, 0, is_suspect);
+    let mut at = search::find_byte(text, 0, is_suspect);
     while at < text.len() {
         let is_forbidden = match text[at] {
             0..0x20 => true,
@@ -247,7 +227,7 @@ pub fn first_forbidden(text: &[u8], fixed: bool) -> Option<(usize, u32)> {
         at += 1;
         // Bytes that aren't ASCII come in groups.
         if text.get(at).is_some_and(|&b| b < 0x7f) {
-            at = find_byte(text, at, is_suspect);
+            at = search::find_byte(text, at, is_suspect);
         }
     }
     None
@@ -255,10 +235,10 @@ pub fn first_forbidden(text: &[u8], fixed: bool) -> Option<(usize, u32)> {
 
 /// Whether the text has characters that fixed mode allows in quotes only.
 pub fn has_quoted_only(text: &[u8]) -> bool {
-    let is_suspect = |b: u8| (b == 0x7f) | (b == 0xc2);
-    let mut at = find_byte(text, 0, is_suspect);
+    let suspects = [0x7f, 0xc2];
+    let mut at = search::find_either(text, 0, suspects);
     while at < text.len() && !is_quoted_only(&text[at..]) {
-        at = find_byte(text, at + 1, is_suspect);
+        at = search::find_either(text, at + 1, suspects);
     }
     at < text.len()
 }

@@ -17,6 +17,7 @@ mod resolver;
 mod rules;
 mod scalar;
 mod scanner;
+mod search;
 mod steps;
 mod text;
 mod token;

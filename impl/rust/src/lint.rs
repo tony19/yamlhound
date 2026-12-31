@@ -10,6 +10,7 @@ use crate::rules::{
     TokenRule, View,
 };
 use crate::scanner::{ErrorKind, Scan, Source, SyntaxError, scan, unacceptable};
+use crate::search;
 use crate::steps;
 use crate::text;
 use crate::token::{Kind, Kinds, Token};
@@ -29,7 +30,7 @@ pub fn lint(data: Vec<u8>, encoding: Option<Encoding>, config: &Config, path: &[
             return only(problem_after(&error.before, config.compat, &problem));
         }
     };
-    let first_line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+    let first_line = &bytes[..search::position(&bytes, b'\n').unwrap_or(bytes.len())];
     if is_disable_file(first_line) {
         return Problems::default();
     }
@@ -141,6 +142,8 @@ struct Linter<'c> {
     rules_by_kind_before: [u32; Kinds::COUNT],
     comment_rules: Vec<Active<Box<dyn CommentRule + 'c>>>,
     line_rules: Vec<Active<Box<dyn LineRule + 'c>>>,
+    /// Which of `line_rules` look at every line, as in `rules_by_kind`.
+    all_line_rules: u32,
     /// Sets of rules, see `RuleId::bit`.
     enabled: u32,
     disabled: u32,
@@ -160,6 +163,7 @@ impl<'c> Linter<'c> {
             rules_by_kind_before: [0; Kinds::COUNT],
             comment_rules: Vec::new(),
             line_rules: Vec::new(),
+            all_line_rules: 0,
             enabled: 0,
             disabled: 0,
             disabled_for_line: 0,
@@ -181,7 +185,11 @@ impl<'c> Linter<'c> {
                     linter.token_rules.push(Active { id, level, check });
                 }
                 Checker::Comment(check) => linter.comment_rules.push(Active { id, level, check }),
-                Checker::Line(check) => linter.line_rules.push(Active { id, level, check }),
+                Checker::Line(check) => {
+                    let all_lines = u32::from(check.checks_all_lines());
+                    linter.all_line_rules |= all_lines << linter.line_rules.len();
+                    linter.line_rules.push(Active { id, level, check });
+                }
             }
         }
         linter
@@ -218,8 +226,17 @@ impl<'c> Linter<'c> {
         self.problems
     }
 
-    /// Checks lines up to, but without, this one.
+    /// Checks lines up to, but without, this one. Most tokens don't start a new line,
+    /// so only that test is inlined.
+    #[inline(always)]
     fn lines_before(&mut self, number: u32, lines: &mut Lines) {
+        if lines.number + 1 < number {
+            self.check_lines(number, lines);
+        }
+    }
+
+    #[inline(never)]
+    fn check_lines(&mut self, number: u32, lines: &mut Lines) {
         while let Some(line) = lines.next_before(number) {
             self.check_line(&line);
         }
@@ -246,7 +263,14 @@ impl<'c> Linter<'c> {
     }
 
     fn check_line(&mut self, line: &Line) {
-        for rule in &self.line_rules {
+        let mut rules = if line.is_special() {
+            (1 << self.line_rules.len()) - 1
+        } else {
+            self.all_line_rules
+        };
+        while rules != 0 {
+            let rule = &self.line_rules[rules.trailing_zeros() as usize];
+            rules &= rules - 1;
             let before = self.problems.list.len();
             let mut report = Report {
                 problems: &mut self.problems,
@@ -279,14 +303,14 @@ impl<'c> Linter<'c> {
         }
         let mut pos = before.end.at();
         let gap = src.bytes.get(pos..after.start.at()).unwrap_or(&[]);
-        if !gap.contains(&b'#') {
+        if !search::contains(gap, b'#') {
             return;
         }
         let mut column = before.end.col + 1;
         let mut previous = None;
         let mut indent_before = None;
         for (line, part) in (before.end.line + 1..).zip(gap.split(|&b| b == b'\n')) {
-            if let Some(hash) = part.iter().position(|&b| b == b'#') {
+            if let Some(hash) = search::position(part, b'#') {
                 let is_later_line = line > before.end.line + 1;
                 if is_later_line && indent_before.is_none() {
                     indent_before = Some(line_indent(src, before.start.at()));
@@ -343,7 +367,7 @@ impl<'c> Linter<'c> {
 
 /// The spaces at the start of the line, up to `\n`, that has `at` in it.
 fn line_indent(src: &Source, at: usize) -> u32 {
-    let newline = src.bytes[..at].iter().rposition(|&b| b == b'\n');
+    let newline = search::last_position(&src.bytes[..at], b'\n');
     let start = newline.map_or(0, |i| i + 1);
     steps::add(at - start);
     let line = &src.bytes[start..];
@@ -411,7 +435,7 @@ impl<'a> Lines<'a> {
         let start = self.start?;
         self.number += 1;
         let text = self.src.text();
-        let mut end = text::find_byte(text, start, |b| b == b'\n');
+        let mut end = search::find_one(text, start, b'\n');
         self.start = (end < text.len()).then_some(end + 1);
         if self.start.is_some() && end > 0 && text[end - 1] == b'\r' {
             end -= 1;
@@ -441,6 +465,21 @@ mod tests {
     }
 
     const COLONS: &str = "rules: {colons: enable, trailing-spaces: enable}";
+
+    /// Most line rules only look at special lines.
+    #[test]
+    fn line_rules() {
+        let config = "rules: {empty-lines: {max: 0}, line-length: {max: 3}, trailing-spaces: enable, \
+                      new-line-at-end-of-file: enable, new-lines: {type: dos}}";
+        let expected = [
+            "1:2 wrong new line character: expected \\r\\n",
+            "2:2 trailing spaces",
+            "3:1 too many blank lines (1 > 0)",
+            "4:4 line too long (4 > 3 characters)",
+            "5:2 no new line character at the end of file",
+        ];
+        assert_eq!(run(config, b"a\nb \n\nc cc\nd"), expected);
+    }
 
     #[test]
     fn directives() {

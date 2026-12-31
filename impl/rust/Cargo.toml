@@ -9,6 +9,12 @@ publish = false
 
 [dependencies]
 regex = "=1.13.2"
+# The version that `regex` uses.
+memchr = { version = "=2.8.4", optional = true }
+
+[features]
+# Searches for bytes with the crate, to compare. See docs/notes/performance.md.
+memchr = ["dep:memchr"]
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }

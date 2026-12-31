@@ -4,6 +4,7 @@
 //! several possible matches that finds first. So this makes a small program for
 //! each pattern and runs it in the same order, but tries nothing twice.
 
+use crate::search;
 use crate::text;
 
 /// Why a pattern isn't used.
@@ -83,7 +84,7 @@ impl PathSpec {
 }
 
 fn contains(text: &[u8], part: &[u8]) -> bool {
-    part.is_empty() || text::find(text, part).is_some()
+    part.is_empty() || search::find(text, part).is_some()
 }
 
 const SLASH: u32 = b'/' as u32;

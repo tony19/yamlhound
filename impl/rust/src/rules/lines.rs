@@ -3,6 +3,7 @@
 
 use super::{Crash, Int, Line, LineRule, Outcome, Report};
 use crate::scanner::{Source, scan};
+use crate::search;
 use crate::text;
 use crate::token::Kind;
 
@@ -60,6 +61,10 @@ pub struct LineLength {
 }
 
 impl LineRule for &LineLength {
+    fn checks_all_lines(&self) -> bool {
+        true
+    }
+
     fn check(&self, line: &Line, report: &mut Report) -> Outcome {
         let content = line.content();
         let max = self.max;
@@ -99,7 +104,7 @@ impl LineLength {
             }
             Some(_) => {}
         }
-        let is_one_word = !content.get(start..).unwrap_or(&[]).contains(&b' ');
+        let is_one_word = !search::contains(content.get(start..).unwrap_or(&[]), b' ');
         Ok(is_one_word
             || self.allow_non_breakable_inline_mappings && has_unbreakable_value(line, content))
     }
@@ -114,7 +119,7 @@ fn has_unbreakable_value(line: &Line, content: &[u8]) -> bool {
     for token in &scan.tokens {
         if after_colon && token.kind == Kind::Scalar {
             let value = text::char_offset(content, token.start.col as usize);
-            return !content[value..].contains(&b' ');
+            return !search::contains(&content[value..], b' ');
         }
         // The token after a colon isn't looked at again.
         after_colon = in_mapping && !after_colon && token.kind == Kind::Value;
@@ -164,6 +169,10 @@ impl LineRule for &NewLines {
 pub struct TrailingSpaces;
 
 impl LineRule for TrailingSpaces {
+    fn checks_all_lines(&self) -> bool {
+        true
+    }
+
     fn check(&self, line: &Line, report: &mut Report) -> Outcome {
         let content = line.content();
         let is_space = |b: &u8| matches!(b, b' ' | b'\t'..=b'\r');

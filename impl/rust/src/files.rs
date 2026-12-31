@@ -17,12 +17,38 @@ pub fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
 
 pub fn read(path: &Path) -> Result<Vec<u8>, Vec<u8>> {
     let read = || {
-        let mut data = Vec::new();
         let mut file = fs::File::open(path)?;
-        file.read_to_end(&mut data)?;
+        let mut data = Vec::new();
+        if !read_at_once(&mut file, &mut data)? {
+            file.read_to_end(&mut data)?;
+        }
         check_size(data)
     };
     read().map_err(|e| error_message(&e, Some(path)))
+}
+
+/// Tries to read a regular file with one call. If that gives as many bytes as the
+/// system said, there is no need for another one to find the end. Returns false if
+/// there may be more to read.
+fn read_at_once(file: &mut fs::File, data: &mut Vec<u8>) -> io::Result<bool> {
+    let size = match file.metadata() {
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        _ => 0,
+    };
+    let Some(size) = usize::try_from(size)
+        .ok()
+        .filter(|size| (1..=MAX_SIZE).contains(size))
+    else {
+        return Ok(false);
+    };
+    // One more byte shows whether the file is longer. It is also the place for the NUL.
+    *data = vec![0; size + 1];
+    let count = match file.read(data) {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
+        result => result?,
+    };
+    data.truncate(count);
+    Ok(count == size)
 }
 
 /// For files that are ignored, but still have to exist.

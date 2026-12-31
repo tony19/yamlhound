@@ -3,6 +3,7 @@
 
 use super::{Int, Outcome, Report, TokenRule, View, is_explicit_key};
 use crate::scanner::Source;
+use crate::search;
 use crate::text::{self, BOM};
 use crate::token::{Kind, Kinds, Style, Token};
 
@@ -166,7 +167,7 @@ impl<'o> Rule<'o> {
         let mut at = token.start.at();
         while let Some(next) = bytes
             .get(at..token.end.at() - 1)
-            .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+            .and_then(|rest| search::position(rest, b'\n'))
         {
             at += next + 1;
             line += 1;

@@ -85,7 +85,7 @@ These were measured together, so there is no number for each.
 - The possible keys are a plain list with a count of dropped ones, instead of a ring buffer.
 
 ### 2. Sixteen bytes at once
-`text::find_byte` goes through groups of 16 bytes and combines the test of all of them with `|`. The test must not branch
+`search::find_byte` goes through groups of 16 bytes and combines the test of all of them with `|`. The test must not branch
 (`|` and `&`, not `||` and `&&`), and then LLVM turns it into vector code by itself. It is used for forbidden characters,
 line ends, comments and block scalars. In a group with other characters, go through it byte by byte, and don't test the
 group again after each one: that made *wide* 19% slower at first.
@@ -280,7 +280,7 @@ first, and line starts from the scanner.
 
 ## For Rust
 
-In the order in which they are worth trying:
+In the order in which they are worth trying. Rust has tried them all since then, see the next section.
 1. Parser events that only hold numbers of tokens.
 2. Test for the end of a line in place before calling the function that checks lines.
 3. `indentation` outside the choice of rule, because every token goes through it.
@@ -288,3 +288,81 @@ In the order in which they are worth trying:
 5. `truthy`: compare the text in the file, after a test of its length and first letter. A plain text over several lines
    always has a space or line break, so it is never one of the words.
 6. Stop reading at the size that the system said. Rust's `read_to_end` needs one more call for each file.
+
+# Second round of the Rust port
+
+The six ideas above, one at a time, and a build with `memchr` to compare. Measured as in the first round.
+
+## Results
+
+Before → after, and the `memchr` build. The load was about 13, so trust the instructions most.
+
+| In-process, one round | Instructions (M), fixed | With `memchr` | Instructions (M), compat | With `memchr` |
+|---|---|---|---|---|
+| community.general, default | 357 → 335 | 324 | 340 → 317 | 314 |
+| community.general, quiet | 339 → 316 | 306 | 321 → 299 | 296 |
+| kube-prometheus, default | 333 → 312 | 286 | 311 → 290 | 282 |
+| kube-prometheus, quiet | 275 → 254 | 230 | 254 → 233 | 227 |
+| wide | 251 → 230 | 209 | not measured | not measured |
+| tiny file, 1,000 times | 25.1 → 24.7 | 24.7 | not measured | not measured |
+
+Allocations stay the same, except for 42 fewer in community.general and 1 fewer in kube-prometheus.
+
+Whole program, default config, `-f parsable`, fixed mode, medians of 40 runs. Blood is the build from its round:
+
+| Whole program | Instructions (M) | With `memchr` | Blood | Wall ms | With `memchr` | Blood | Peak memory, MB | With `memchr` | Blood |
+|---|---|---|---|---|---|---|---|---|---|
+| community.general, `-j1` | 1,142 → 1,110 | 1,097 | 1,045 | 92.0 → 90.1 | 87.5 | 81.0 | 6.1 → 5.6 | 5.7 | 4.6 |
+| community.general, `-j2` | 1,149 → 1,118 | 1,105 | 1,062 | 49.9 → 49.8 | 49.3 | 45.1 | 6.9 → 6.5 | 6.5 | 6.1 |
+| community.general, `-j6` | 1,172 → 1,140 | 1,126 | 1,094 | 48.4 → 48.3 | 48.9 | 50.0 | 7.5 → 7.1 | 7.3 | 7.0 |
+| community.general, `-j18` | 1,178 → 1,144 | 1,133 | 1,111 | 53.2 → 52.6 | 52.2 | 50.7 | 7.7 → 7.5 | 7.4 | 8.5 |
+| kube-prometheus, `-j1` | 412 → 390 | 364 | 335 | 30.6 → 27.8 | 27.2 | 25.4 | 11.3 → 9.2 | 9.2 | 8.2 |
+| kube-prometheus, `-j2` | 416 → 393 | 367 | 340 | 18.6 → 18.0 | 17.3 | 15.0 | 15.1 → 12.4 | 12.3 | 12.0 |
+| kube-prometheus, `-j6` | 420 → 396 | 371 | 342 | 11.1 → 10.7 | 10.1 | 8.8 | 22.4 → 19.5 | 19.5 | 18.9 |
+| kube-prometheus, `-j18` | 422 → 398 | 373 | 347 | 11.1 → 10.4 | 9.1 | 8.4 | 23.4 → 19.8 | 20.3 | 21.1 |
+
+The system's part of the instructions grows with the load, so compare only within this table. The size of the binary
+stays at 1,677,232 bytes. With `memchr` it is 1,677,248.
+
+## Kept
+
+Change in instructions, fixed mode, against the step before.
+
+| Idea | comm quiet | kube quiet | wide |
+|---|---|---|---|
+| Test in place whether a line has ended, without a call | −3.0% | −2.4% | −1.9% |
+| `line-length` and `trailing-spaces` are the only rules for ordinary lines | −2.5% | −4.0% | −1.5% |
+| `truthy` compares the text in the file and doesn't decode it | −1.9% | −1.7% | −1% |
+| Go on byte by byte after the first character that isn't ASCII, in plain and quoted text | +0.3% | +0.3% | −4.2% |
+| Stop reading when a regular file has as many bytes as the system said (whole program) | −0.8% | −0.3% | −0.4% |
+
+- **ASCII.** Comments and block scalars already did this. Plain and quoted text searched again after every such byte.
+- **Reading.** The first call asks for one byte more than the size. If it gets another number of bytes than the size, the
+  file is read to the end as before. So are pipes, and files with a size of 0. The lower peak memory comes from this.
+- **A fixed part of an ignore pattern** was already in Rust, as idea 11.
+
+## Dropped
+
+| Idea | Effect | Why |
+|---|---|---|
+| Events that only hold numbers of tokens | 0.0% to +0.1% (tiny file: +0.5%) | An event is changed in place and never copied for the syntax check, so its size doesn't matter |
+| `indentation` outside the choice of rule | 0% to −0.3% with a box, +0.4% to +0.6% without | Rust has no choice of rule to skip, only a call through a table |
+| `truthy`: test the length and first letter first | 0% | The `match` on the words already does that |
+| Test in place whether a block ends, without a call (marked *New* in Blood's table) | 0.0% to +0.1% | No difference |
+
+## The build with `memchr`
+
+```sh
+cd impl/rust
+cargo build --release --features memchr
+```
+
+It uses the version that `regex` has, so there is nothing else to download. The feature is off by default. The default
+build has the same instruction counts as before the feature was added, within 0.1% (tiny file: 0.3%).
+
+All searches for one to three bytes or for a short text are in `src/search.rs`, once with our loops and once with the
+crate. In fixed mode it also finds the end of comments and block scalar lines, and of text in single quotes.
+
+**What it isn't used for:** plain text and double quotes, which end at more than three different bytes, and the search
+for forbidden characters. In compat mode the scanner doesn't use it, because there U+0085, U+2028 and U+2029 end a line
+too. Searching past them again and again could take quadratic time. That is why compat gains less.

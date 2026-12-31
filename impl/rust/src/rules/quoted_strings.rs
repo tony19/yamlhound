@@ -5,6 +5,7 @@ use crate::pattern::Pattern;
 use crate::resolver::{Implicit, resolve};
 use crate::scalar;
 use crate::scanner::{Source, scan};
+use crate::search;
 use crate::text;
 use crate::token::{Kind, Kinds, Style, Token};
 
@@ -183,7 +184,7 @@ fn has_escaped_line_break(view: &View) -> bool {
         return false;
     }
     let text = &view.src.bytes[token.start.at() + 1..token.end.at() - 1];
-    text::find(text, b"\\\n").is_some() || text::find(text, b"\\\r\n").is_some()
+    search::find(text, b"\\\n").is_some() || search::find(text, b"\\\r\n").is_some()
 }
 
 /// Whether the value would be the same without quotes.
