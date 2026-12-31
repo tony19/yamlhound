@@ -174,6 +174,15 @@ def scanner():
         'crlf-first': '\r\na: 1\n',
         'lf-crlf': '\n\r\n\n\r\n\r\n'})
     one('line-breaks/column', 'a: "x\u2028y"\nb:  1\n', COLONS)
+    # Fixed mode skips a BOM at the start of a line, but not everywhere.
+    for i, before in enumerate((
+            '', '\n', '# x\n', '---\n', 'a\n...\n', 'a\n', 'a: b\n', 'a:\n',
+            '"a"\n', '"a\n', '[\n', '|\n', '>\n', '- |\n', '|\n a\n', 'a: |\n',
+            ' ', 'a: ', '- ', '\ufeff')):
+        table(f'bom/{i}', DEFAULT, {
+            str(k): f'{before}\ufeff{rest}' for k, rest in enumerate((
+                '', '\t', '\ta', ' a\n', ' b: 1\n', '# c\n', '- b\n', '--- b\n',
+                'b:  1\n', '"b"\n', '\n', '\n\t', '%YAML 1.1\n---\n'))})
     table('block-scalar', DEFAULT, {
         'blank-first': '---\na: |\n     \n  b\n',
         'blank-too-long': '---\na: |\n      \n   b\n  c\nd:  1\n',
@@ -196,6 +205,12 @@ def scanner():
 
 
 def rules():
+    # A skipped tag or anchor changes which token yamllint looks at next.
+    table('indentation-skipped', 'rules: {indentation: enable}\n', {
+        'tag': 'a: !t\n- !t\nb: !t\nb: 1\n',
+        'anchor': 'a: &a\n- &b\nb: &c\nb: 1\n',
+        'both': 'a: &a !t\n- !t &b\nb: !t &c\nb: 1\n',
+        'nested': 'x:\n  a: !t\n  - !t\n  b: !t\n  b: 1\ny: !t\ny: 1\n'})
     ordering = rule('key-ordering')
     anchors = rule('anchors', forbid_unused_anchors=True,
                    forbid_duplicated_anchors=True)
@@ -219,6 +234,18 @@ def rules():
         'after-two-strays': '{b: 1}\n]\n]\n{b: 1, a: 2}\n',
         'after-stray-in-line': '[]] [[{c: 1, b: 2, a: 1}]]\n',
         'after-stray': '- a\n]\n- [[{c: 1, b: 2, a: 2}]]\n'})
+    # strcoll refuses a NUL, so the original stops where it compares one.
+    keys = {'nul': '\\0', 'empty': '', 'a': 'a', 'a-nul': 'a\\0',
+            'nul-a': '\\0a', 'one': '\\x01'}
+    for name, first in keys.items():
+        table(f'key-ordering/{name}', ordering, {
+            other: f'"{first}": 1\n"{second}": 1\na: 1\n'
+            for other, second in keys.items()})
+        one(f'key-ordering/{name}-only', f'"{first}": 1\n', ordering)
+    # A message with a newline, which can look like the next file.
+    for name in ('parsable', 'standard', 'colored', 'github'):
+        one(f'key-ordering/newline-{name}', "{a:,?!\n\n':", ordering,
+            ['-f', name])
     table('key-stack', 'rules: {key-ordering: enable, '
                        'key-duplicates: enable}\n', {
         'stray-first': ']\n{b: 1, a: 2}\n',
@@ -367,7 +394,12 @@ SUPPORTED_REGEX = {    # name: (key, pattern)
     'case': ('ß', '[ẞ]'), 'empty': ('b', ''), 'lazy': ('bb', '^b+?$'),
     'set-dash': ('-', '[a-]'), 'set-tilde': ('~', '[a~~b]'),
     'size-nested': ('b', '(b{20}|a){50}|b'), 'size-sum': ('b', 'a{500}b*|b{500}'),
-    'size-kept': ('b', '(a{1000}){0}b'), 'group': ('b', '(?:b)'), 'surrogate': ('\\ud800', r'\ud800')}
+    'size-kept': ('b', '(a{1000}){0}b'), 'group': ('b', '(?:b)'), 'surrogate': ('\\ud800', r'\ud800'),
+    'nested': ('b', '(' * 50 + 'b' + ')+' * 50),
+    'nested-lazy': ('b', '(?:' * 50 + 'b' + '){1,}?' * 50),
+    'nested-maybe': ('ab', 'a' + '(' * 50 + 'b' + ')?' * 50 + '$'),
+    'nested-counts': ('aaaaa', '^((a{2,}){1,3}){2}$'),
+    'nested-counts-more': ('aaaa', '^((a{2,}){1,3}){2}$')}
 UNSUPPORTED_REGEX = {
     'flag': '(?i)B', 'ahead': 'b(?=c)', 'not-ahead': 'b(?!c)',
     'behind': '(?<=a)b', 'atomic': '(?>b)', 'end': r'b\Z', 'class': r'\pL',
@@ -433,6 +465,43 @@ CONFIG_ERRORS = {    # one or more for each row of the table in D24
                    'colons: {nope: 1}}\n'}
 
 
+BIG = [sign + str(n) for sign in ('', '-') for n in (
+    10 ** 9, 10 ** 9 + 1, 2 ** 31, 2 ** 63 - 1, 2 ** 63, 2 ** 63 + 1, 2 ** 64,
+    10 ** 18 - 1, 10 ** 18, 10 ** 18 + 1, 10 ** 19 + 7, 10 ** 27 + 10 ** 9,
+    10 ** 36 - 1, 10 ** 36)] + [
+    '-0xde0b6b3a7640001', '-0b' + '1' * 65, '-0' + '7' * 22,
+    '-1_000_000_000_000_000_001', '-190:00:00:00:00:00:00:00:00:00:01']
+DATES = [    # as yamllint, so PyYAML, reads them
+    '1900-02-29', '2000-02-29', '2100-02-29', '2023-02-29', '2024-02-29',
+    '2024-02-30', '2024-04-31', '2024-12-31', '2024-00-01', '2024-13-01',
+    '2024-01-00', '0000-01-01', '0001-01-01', '0004-02-29', '2024-1-1',
+    '9999-12-31', *(f'2020-01-01 {time}' for time in (
+        '00:00:00', '23:59:59', '24:00:00', '00:60:00', '00:00:60', '0:00:00',
+        '00:00:00.1234567', '00:00:00.', '00:00:00Z', '00:00:00 +23:59',
+        '00:00:00 -23:59', '00:00:00 +24:00', '00:00:00 -24:00',
+        '00:00:00 +24', '00:00:00 +23:60', '00:00:00 +22:99', '00:00:00 +99',
+        '00:00:00 +0', '00:00:00 -00:00', '00:00:00 +1:30')),
+    '1900-02-29T00:00:00Z', '1900-02-29 00:00:00 +24:00',
+    '0001-01-01 00:00:00 +23:59', '9999-12-31 23:59:59 -23:59']
+MERGED = [    # two keys can be one node, or only look the same
+    '<<: [{&k colons: enable}, {*k : disable}]',
+    '<<: [{&k colons: disable}, {*k : enable}]',
+    '<<: [{colons: enable}, {colons: disable}]',
+    '<<: [{colons: disable}, {colons: enable}]',
+    '<<: {&k colons: enable, *k : disable}',
+    '<<: {&k colons: enable}, *k : disable',
+    '&k colons: enable, <<: {*k : disable}',
+    '&k colons: enable, *k : disable',
+    '<<: [&m {colons: enable}, {colons: disable}, *m ]',
+    '<<: [&m {colons: enable}, *m , {colons: disable}]',
+    '<<: [{&k colons: enable, comments: disable}, {comments: enable}, '
+    '{*k : disable}]',
+    '<<: {<<: [{&k colons: enable}, {*k : disable}]}',
+    '<<: [{<<: {&k colons: enable}}, {<<: {*k : disable}}]',
+    '<<: {&k colons: enable}, <<: {*k : disable}',
+    '<<: [{&k colons: {level: error}}, {*k : {level: warning}}]']
+
+
 def configs():
     for name, config in CONFIG_ERRORS.items():
         if config is None:
@@ -466,6 +535,20 @@ def configs():
             'true', 'false', '0o17', '017', '0b11', '1:30', '1_0', '15.0',
             '"15"', '+15', '-1', '0xf', '99999999999999999999')):
         one(f'number/{i}', line, f'rules: {{line-length: {{max: {value}}}}}\n')
+    # Limits that need more than 64 bits, or more than one group of digits.
+    for i, value in enumerate(BIG):
+        config = f'max: {value}'
+        one(f'big-number/{i}-line', 'a\n',
+            f'rules: {{line-length: {{{config}}}}}\n')
+        one(f'big-number/{i}-empty', 'a\n\nb\n',
+            f'rules: {{empty-lines: {{{config}, max-end: {value}}}}}\n')
+        one(f'big-number/{i}-spaces', 'a:\n  b: [1]\n',
+            f'rules: {{indentation: {{spaces: {value}}}, '
+            f'brackets: {{min-spaces-inside: {value}}}}}\n')
+    for i, value in enumerate(DATES):
+        one(f'date/{i}', BAD, COLONS + f'x: {value}\n')
+    for i, rules in enumerate(MERGED):
+        one(f'merged/{i}', 'a:  1 #b\n', f'rules: {{{rules}}}\n')
     for name in ('relaxed', 'default'):
         many(f'built-in/{name}',
              {'a.yaml': '#x\n on:   yes\n# c\n  # d\nk: ' + 'x' * 90 + ' y\n'},
@@ -554,6 +637,31 @@ def ignores():
             'root': ({'a.yaml': BAD, 'd/a.yaml': BAD}, [*PARSABLE, '.'],
                      '|\n  /a.yaml')}.items():
         many(f'ignore/{name}', files, args, f'{DEFAULT}ignore: {config}\n')
+    # A pattern also matches before a newline at the very end of the path.
+    odd = {'x.yaml': BAD, 'x.yaml\n': BAD, 'x.yaml\n\n': BAD, 'y.yml\n': BAD,
+           'd\n/a.yaml': BAD, 'e/x.yaml\n': BAD, 'e/x\n.yaml': BAD}
+    for i, lines in enumerate((
+            ['*.yaml'], ['/x.yaml'], ['x.*'], ['x.yaml?'], ['y.yml'], ['d'],
+            ['d/'], ['/d/*'], ['e/*.yaml'], ['e/**'], ['**/x.yaml'],
+            ['x*'], ['*', '!x.yaml'], ['[x].yaml'], ['x?.yaml'], ['/'])):
+        config = f'{COLONS}ignore: {json.dumps(lines)}\n'
+        many(f'ignore/newline-{i}', odd, [*PARSABLE, *odd], config)
+        many(f'ignore/newline-{i}-walked', odd, [*PARSABLE, '.'],
+             config + 'yaml-files: ["*.yaml", "/y.yml"]\n')
+    # Which pattern wins for a file in folders that match several.
+    deep = {'a/b/c.yaml': BAD, 'a/d.yaml': BAD, 'b/c.yaml': BAD,
+            'b/a/d.yaml': BAD, 'a/b/c/d.yaml': BAD, 'c.yaml': BAD}
+    for i, lines in enumerate((
+            ['a/', '!b/'], ['a/', '!b/', 'c/'], ['!a/', 'b/'], ['b/', '!a/'],
+            ['a/', '!a/b/'], ['a/', '!c.yaml'], ['a', '!b'], ['a', '!b/'],
+            ['a/', '!b'], ['a/**', '!b/'], ['a/', '!b/*'], ['a/', '!b/**'],
+            ['a/', '!a/', 'a/'], ['a/', '!b/', 'c.yaml'], ['*', '!a/'],
+            ['*/', '!b/'], ['/a/', '!b/'], ['**/b/', '!a/'], ['!b/', 'a/'],
+            ['**/*'], ['**/*/**'], ['*/'], ['**'], ['*/**/*'], ['**/**/c.yaml'],
+            ['a/**/c.yaml'], ['a/**/**'], ['/**/b'], ['a//b'], ['**/'])):
+        config = f'{COLONS}ignore: {json.dumps(lines)}\n'
+        many(f'ignore/order-{i}', deep, [*PARSABLE, *deep], config)
+        many(f'ignore/order-{i}-walked', deep, [*PARSABLE, '.'], config)
     many('ignore/stdin', {}, [*PARSABLE, '-'],
          DEFAULT + 'ignore: ["*", stdin]\n', stdin=BAD)
     many('ignore/rule', THREE, run, DEFAULT + 'rules: {colons: {ignore: '
@@ -586,6 +694,23 @@ def walks():
                         'd/lf.yaml': {'link': '../e/in.yaml'},
                         'top.yaml': {'link': 'd'}},
          [*PARSABLE, 'd', 'top.yaml'], DEFAULT)
+    # Links to a folder are neither files to lint nor folders to enter, even
+    # with a name like a file.
+    linked = {'e/in.yaml': BAD, 'd/a.yaml': BAD, 'd/z.yaml': {'link': '../e'},
+              'd/m/up.yaml': {'link': '../..'}, 'd/m/plain': {'link': '../../e'},
+              'd/two.yaml': {'link': 'z.yaml'}, 'd/file.yaml':
+              {'link': '../e/in.yaml'}, 'd/itself.yaml': {'link': 'itself.yaml'}}
+    whole = {k: v for k, v in linked.items() if 'itself' not in k}
+    for name, files, args in (
+            ('walked', whole, ['d']), ('all', whole, ['.']),
+            ('listed', whole, ['--list-files', 'd']),
+            ('named', whole, ['d/z.yaml']), ('named-slash', whole, ['d/z.yaml/']),
+            ('named-inside', whole, ['d/z.yaml/in.yaml', 'd/two.yaml/in.yaml']),
+            ('itself', linked, ['d']),
+            ('itself-listed', linked, ['--list-files', 'd'])):
+        many(f'walk/linked-{name}', files, [*PARSABLE, *args], COLONS)
+        many(f'walk/linked-{name}-any', files, [*PARSABLE, *args],
+             COLONS + 'yaml-files: ["*"]\nignore: [case-config]\n')
     many('walk/broken-link', {**TREE, 'd/m/bad.yaml': {'link': 'nowhere'}},
          [*PARSABLE, 'd'], DEFAULT)
     many('walk/folder-named-yaml', {**TREE, 'd/dir.yaml/i.yaml': BAD},
@@ -657,6 +782,18 @@ def command_line():
     many('arguments/help', files, ['-h'], differs='the ports have their own '
          'name and options (behaviour, section 1)')
     many('arguments/none', files, [])
+    # Short flags that are joined, with a dash or a value where none belongs.
+    for i, args in enumerate((
+            ['-s-'], ['-s-x'], ['-s-s'], ['-s--'], ['-sx'], ['-s='], ['-s=x'],
+            ['-ss'], ['-s', '-'], ['-s-f', 'parsable'], ['-s-', '-f', 'parsable'],
+            ['-f-'], ['-f='], ['-f=parsable'], ['-f', '-'], ['-f', '--'],
+            ['-sf-'], ['-sf=parsable'], ['-c-'], ['-c=c'], ['-cc'], ['-sc', 'c'],
+            ['-d-'], ['-d='], ['-d', '-'], ['-d', ''], ['-'], ['---'],
+            ['--='], ['--s'], ['--strict='], ['--format='], ['--format', '-s'],
+            ['-1'], ['-s1'], ['- s'], ['-s x'], ['--', '-s-'], ['-é'],
+            ['-sé'], ['--strict-'], ['-x'], ['-xs'])):
+        many(f'arguments/short-{i}', files, [*args, 'a.yaml'])
+        many(f'arguments/short-{i}-last', files, ['a.yaml', *args])
     many('arguments/after-dashes', {'a.yaml': BAD},
          ['a.yaml', '-s', '--', '-x.yaml'])
     one('arguments/strict-no-warnings', WARNING, DEFAULT,
@@ -695,6 +832,17 @@ def encodings():
         'utf16-emoji': '---\na:  😀 b  # x\n'.encode('utf-16'),
         'utf16-surrogate': start.encode('utf-16-le') + b'\x00\xd8',
         'utf16-odd': start.encode('utf-16') + b'a',
+        **{f'utf16-{order}-{name}': b''.join(
+            unit.to_bytes(2, order) for unit in (0xfeff, 97, 58, 32, *units, 10))
+           for order in ('little', 'big') for name, units in {
+               'low': [0xdc00], 'low-low': [0xdc00, 0xdc00],
+               'low-high': [0xdc00, 0xd800], 'high-high': [0xd800, 0xd800],
+               'high-high-low': [0xd800, 0xd800, 0xdc00], 'high-a': [0xd800, 97],
+               'low-last': [0xdfff, 0xdfff], 'high-last': [0xdbff, 0xdfff],
+               'high-first': [0xd800, 0xdc00], 'after': [0xe000, 0xe000],
+               'before': [0xd7ff, 0xd7ff], 'pair-low':
+               [0xd800, 0xdc00, 0xdc00]}.items()},
+        'utf32-surrogate': start.encode('utf-32') + b'\x00\xdc\x00\x00',
         'utf32-too-big': start.encode('utf-32') + b'\x00\x00\x11\x00',
         **{f'nul-{n}': b'\0' * n for n in (1, 2, 3, 4)}})
 

@@ -23,6 +23,7 @@ import check      # noqa: E402
 import execute    # noqa: E402
 import extra      # noqa: E402
 import fuzz       # noqa: E402
+import growth     # noqa: E402
 import run        # noqa: E402
 
 # Prints one finding per input line that has a tab, and exits 1 if any.
@@ -323,7 +324,17 @@ except PermissionError: out.append(b'locked')
                  '\x1b[31merror\x1b[0m    syntax error: x (syntax)\n',
                  {b'a.yaml'}),
                 ('::group::a.yaml\n::error file=a.yaml,line=1,col=2::1:2 '
-                 'syntax error: x (syntax)\n::endgroup::\n', {b'a.yaml'})):
+                 'syntax error: x (syntax)\n::endgroup::\n', {b'a.yaml'}),
+                # A key with newlines in a message, before a syntax error.
+                ('a.yaml:1:1: [error] key "x\n\n\'" in mapping (a-b)\n'
+                 'a.yaml:' + error, {b'a.yaml'}),
+                ('a.yaml\n  1:1       error    key "x\n\n\'" in mapping  '
+                 '(a-b)\n  1:2       error    syntax error: x (syntax)\n\n'
+                 'b.yaml\n  1:2       error    syntax error: x (syntax)\n\n',
+                 {b'a.yaml', b'b.yaml'}),
+                ('::group::a.yaml\n::error file=a.yaml,line=1,col=1::1:1 '
+                 '[a-b] key "x\n\n\'" in mapping\n::error file=a.yaml,line=1,'
+                 'col=2::1:2 syntax error: x (syntax)\n', {b'a.yaml'})):
             with self.subTest(text=text):
                 self.assertEqual(run.syntax_errors(text.encode()), names)
         self.assert_caught(
@@ -343,6 +354,33 @@ except PermissionError: out.append(b'locked')
             self.assertEqual(code, 1, out)
             self.assertEqual(re.findall(r'FAIL .*, (\S+) \(T5\): 0 same', out),
                              [title])
+
+    def test_terminal(self):
+        def output(change, timeout=60):
+            worker = execute.Worker([], tempfile.mkdtemp(dir=self.dir), timeout)
+            return worker.run_tty(execute.Program(self.fake('tty', change)), [],
+                                  {}, self.dir, self.path('in.yaml', ''))
+
+        # More than a terminal holds, so it must be read all the time.
+        found = output('out = [b"x" * 300_000, b"\\n"]; code = 3')
+        self.assertEqual(found, {'exit': 3, 'stdout': b'x' * 300_000 + b'\r\n',
+                                 'stderr': b'', 'error': None})
+        found = output('print(sys.stdout.isatty(), flush=True); time.sleep(99)',
+                       timeout=1)
+        self.assertEqual((found['stdout'], found['error']),
+                         (b'True\r\n', 'hang'))
+
+    def test_growth(self):
+        # Work that is linear, then quadratic, in the size of the input.
+        for power, good in (1, True), (2, False):
+            port = self.path('slow', f'#!{sys.executable}\nimport sys, os\n'
+                             'n = os.path.getsize(sys.argv[-1]) / 250_000\n'
+                             f'sum(range(int(3e6 * n ** {power})))\n')
+            os.chmod(port, 0o700)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(growth.check(port, ['keys']), good)
+            self.assertIn('2 checks, 0' if good else '2 failed', out.getvalue())
 
     def test_nothing_to_compare(self):
         with self.assertRaises(run.Unusable):
@@ -534,7 +572,8 @@ class Fuzz(unittest.TestCase):
         self.assertGreater(len(folders), 200)
         for pattern in (r'extends: \./base2', r'ignore: .*!', r'ignore: .*\*\*',
                         r'disable rule:\S+ rule:\S+', '😀{1020}',
-                        r'ignored-keys: \[".*\['):
+                        r'ignored-keys: \[".*\[', r'"b(\((\?:)?){20}',
+                        r'(?m)^a: !t\n- !t'):
             self.assertTrue(any(re.search(pattern, t) for t in texts), pattern)
 
 

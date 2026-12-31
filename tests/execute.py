@@ -14,7 +14,6 @@ import os
 import pickle
 import pty
 import re
-import select
 import shutil
 import signal
 import sqlite3
@@ -39,6 +38,7 @@ KEEP_DAYS = 7
 TRACEBACK = re.compile(rb'^Traceback \(most recent call last\):$', re.M)
 # Python reads these when it starts, so batching can't apply them.
 STARTUP_ENV = ('PYTHON', 'LC_', 'LANG')
+TTY_END = b'\0end of the output\0'
 
 
 class Unusable(Exception):
@@ -225,31 +225,35 @@ class Worker:
         return self.servers[program.path]
 
     def run_tty(self, program, argv, env, cwd, stdin):
+        """The terminal stays open until everything has been read.
+
+        macOS can drop output that nobody has read when the last program that
+        has the terminal open ends. So the end is marked, not closed.
+        """
         master, slave = pty.openpty()
+        data = bytearray()
+
+        def read():
+            while not data.endswith(TTY_END):
+                data.extend(os.read(master, 65536))
+
+        reader = threading.Thread(target=read)
+        reader.start()
         with open(stdin, 'rb') as i, tempfile.TemporaryFile() as e:
-            process = subprocess.Popen(
-                [*program.command(), *argv], cwd=cwd, env=env,
-                stdin=i, stdout=slave, stderr=e)
-            os.close(slave)
-            data, killed = b'', False
-            end = time.monotonic() + self.timeout
-            while True:
-                left = end - time.monotonic()
-                if left <= 0 or not select.select([master], [], [], left)[0]:
-                    process.kill()
-                    killed = True
-                    break
-                try:
-                    part = os.read(master, 65536)
-                except OSError:    # how Linux reports the end
-                    break
-                if not part:
-                    break
-                data += part
-            os.close(master)
-            code = process.wait()
+            try:
+                process = subprocess.Popen(
+                    [*program.command(), *argv], cwd=cwd, env=env,
+                    stdin=i, stdout=slave, stderr=e)
+                code, killed = batch.limit(process.pid, self.timeout)
+                process.returncode = code
+            finally:
+                os.write(slave, TTY_END)
+                reader.join()
+                os.close(slave)
+                os.close(master)
             e.seek(0)
-            return {'exit': exit_code(code), 'stdout': data,
+            return {'exit': exit_code(code),
+                    'stdout': bytes(data.removesuffix(TTY_END)),
                     'stderr': e.read(), 'error': 'hang' if killed else None}
 
     def close(self):

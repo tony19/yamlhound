@@ -194,30 +194,32 @@ def random_config(rng, base='any'):
             'unknown: 1', 'compat: true', 'compat: false']))
     rules = rng.sample(sorted(OPTIONS), rng.choice([1, 3, 8, 23]))
     lines.append('rules:')
-    for rule in rules:
-        if rng.random() < 0.15:
-            lines.append(f'  {rule}: {rng.choice(["enable", "disable"])}')
-            continue
-        options = dict(OPTIONS[rule])
-        chosen = {}
-        for name in rng.sample(sorted(options), len(options)):
-            if rng.random() < 0.6:
-                chosen[name] = (
-                    random_patterns(rng) if options[name] is PATTERNS
-                    else rng.choice(options[name]))
-        if rule == 'quoted-strings' and rng.random() < 0.99:
-            fix_quoted(chosen)
-        text = [f'{k}: {flow(v)}' for k, v in chosen.items()]
-        if rng.random() < 0.3:
-            text.append(f'level: {rng.choice(["error", "warning"])}')
-        if rng.random() < 0.02:
-            text.append('ignore: ["in.yaml"]')
-        if rng.random() < 0.004:
-            text.append(rng.choice([
-                'level: bad', 'nope: 1', 'max: true', 'max: 0o17',
-                'max: 1.5', 'present: 1', 'spaces: null']))
-        lines.append(f'  {rule}: {{{", ".join(text)}}}')
+    lines += [random_rule(rng, rule) for rule in rules]
     return '\n'.join(lines) + '\n'
+
+
+def random_rule(rng, rule):
+    if rng.random() < 0.15:
+        return f'  {rule}: {rng.choice(["enable", "disable"])}'
+    options = dict(OPTIONS[rule])
+    chosen = {}
+    for name in rng.sample(sorted(options), len(options)):
+        if rng.random() < 0.6:
+            chosen[name] = (
+                random_patterns(rng) if options[name] is PATTERNS
+                else rng.choice(options[name]))
+    if rule == 'quoted-strings' and rng.random() < 0.99:
+        fix_quoted(chosen)
+    text = [f'{k}: {flow(v)}' for k, v in chosen.items()]
+    if rng.random() < 0.3:
+        text.append(f'level: {rng.choice(["error", "warning"])}')
+    if rng.random() < 0.02:
+        text.append('ignore: ["in.yaml"]')
+    if rng.random() < 0.004:
+        text.append(rng.choice([
+            'level: bad', 'nope: 1', 'max: true', 'max: 0o17',
+            'max: 1.5', 'present: 1', 'spaces: null']))
+    return f'  {rule}: {{{", ".join(text)}}}'
 
 
 def fix_quoted(chosen):
@@ -518,14 +520,131 @@ def build_file(rng, name, bases):
     return case
 
 
+# Small documents with many tags, anchors and aliases, mostly valid
+
+PROPERTIES = ['!t', '&a', '!!str', '&b', '&a !t', '!t &b', '!', '&a\n   !t']
+KEYS = ['a', 'b', 'b', 'c', 'd', '"a"', '*a ', '[a]', '']
+SMALL = [' 1', ' x y', ' []', ' *a', ' [&a x, !t y]', ' {b: !t , *a : 1}']
+
+
+class Block:
+    """Each document has its own habits, or all would look the same."""
+
+    def __init__(self, rng):
+        self.rng = rng
+        self.properties = rng.sample(PROPERTIES[:rng.choice([4, 8])], 2)
+        self.chance = rng.choice([0.2, 0.5, 0.8])
+        self.empty = rng.choice([0.2, 0.5, 0.8])
+        self.keys = KEYS[:rng.choice([5, 5, 9])]
+        self.text = self.block(0, rng.choice([1, 1, 2, 3]), False)
+
+    def property(self, chance):
+        if self.rng.random() < chance:
+            return self.rng.choice(self.properties)
+        return ''
+
+    def value(self, indent, depth, sequence):
+        """What follows a hyphen, if it is in a sequence, or a colon."""
+        rng = self.rng
+        text = self.property(self.chance)
+        text = ' ' + text if text else ''
+        if depth == 0 or rng.random() < 0.5:
+            if rng.random() < self.empty:
+                return text + '\n'
+            space = '\n' + ' ' * indent + '  '
+            return text + rng.choice([*SMALL, f'{space}x', f' |{space}x']) + '\n'
+        if sequence and not text and rng.random() < 0.5:
+            inner = self.block(indent + 2, depth - 1, rng.random() < 0.4)
+            return ' ' + inner[indent + 2:]
+        if not sequence and rng.random() < 0.6:
+            return text + '\n' + self.block(indent, depth - 1, True)
+        return text + '\n' + self.block(indent + rng.choice([1, 2, 2, 2, 4]),
+                                        depth - 1, rng.random() < 0.4)
+
+    def block(self, indent, depth, sequence):
+        rng, text = self.rng, ''
+        for _ in range(rng.choice([1, 2, 2, 3])):
+            start = '-'
+            if not sequence:
+                start = self.property(self.chance / 4)
+                start += (' ' if start else '') + rng.choice(self.keys) + ':'
+                if rng.random() < 0.05:
+                    start = f'? {start[:-1]}\n{" " * indent}:'
+            wrong = rng.choice([-1, 1]) if rng.random() < 0.01 else 0
+            text += (' ' * (indent + wrong) + start +
+                     self.value(indent, depth, sequence))
+        return text
+
+
+def build_block(rng, name):
+    data = Block(rng).text.encode()
+    if rng.random() < 0.1:
+        data = mutate(rng, data)
+    rules = ['indentation', *rng.sample(
+        sorted(set(OPTIONS) - {'indentation'}), rng.choice([0, 0, 1, 2]))]
+    lines = [random_rule(rng, rule) for rule in rules]
+    lines[0] = lines[0].replace('disable', 'enable')
+    return cases.lint(name, data, '\n'.join(['rules:', *lines]) + '\n')
+
+
+# Regular expressions with groups in groups
+
+def nested_regex(rng):
+    """A few groups with anything in them, or many simple ones.
+
+    Python would need years for many groups if the match can fail late, so
+    those have no "$" and nothing that can be empty.
+    """
+    kind = rng.choice(['deep', 'whole', 'part'])
+    repeats = ['', '*', '+', '+', '?', '{1,}', '{,}', '+?', '*?']
+    starts, ends = ['b|', 'a', '^', r'\b'], ['|b', 'b']
+    if kind == 'deep':
+        text = rng.choice(['a', '[ab]', 'ab', '.', r'\w'])
+        repeats = ['', rng.choice(repeats)]
+        depth = rng.randrange(4, 51)
+    else:
+        text = rng.choice(['a', 'b', '[ab]', 'ab', 'a|b', '.', r'\w'])
+        depth = rng.choice([1, 2, 2, 2, 3])
+        if kind == 'part':
+            starts.append('|')
+            ends += ['|', '$']
+    for _ in range(depth):
+        start, end, repeat = rng.choice(['(', '(?:']), '', rng.choice(repeats)
+        if kind != 'deep':
+            if rng.random() < 0.6:
+                low = rng.randrange(4)
+                repeat = rng.choice([f'{{{low}}}', f'{{{low},}}',
+                                     f'{{{low},{low + rng.randrange(3)}}}'])
+            if rng.random() < 0.4:
+                start += rng.choice(starts)
+            if rng.random() < 0.4:
+                end = rng.choice(ends)
+        text = f'{start}{text}{end}){repeat}'
+    return {'deep': f'b{text}', 'whole': f'^{text}$', 'part': text}[kind]
+
+
+def build_nested_regex(rng, name):
+    """Shows which keys a pattern matches: only the others are reported."""
+    pattern = nested_regex(rng)
+    texts = ['a' * n for n in range(7)] + [
+        ''.join(rng.choices('aab ', k=rng.randrange(1, 7))) for _ in range(12)]
+    data = ''.join(f'- {{"~": 1, "{text}": 1}}\n' for text in texts)
+    return cases.lint(name, data, 'rules: {key-ordering: {ignored-keys: '
+                      f'[{flow(pattern)}]}}}}\n')
+
+
 def build_one(seed, index, bases):
     rng = random.Random(f'{seed}:{index}')
     name = f'fuzz/{seed}/{index}'
     # The first cases of each seed are the snippets, unchanged.
     if index < len(SNIPPETS):
         case = cases.lint(name, SNIPPETS[index], random_config(rng))
-    elif rng.random() < 0.1:
+    elif (kind := rng.random()) < 0.1:
         case = build_folder(rng, name, bases)
+    elif kind < 0.2:
+        case = build_block(rng, name)
+    elif kind < 0.23:
+        case = build_nested_regex(rng, name)
     else:
         case = build_file(rng, name, bases)
     configs = [case['config'] or '', *(

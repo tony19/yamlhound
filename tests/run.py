@@ -28,7 +28,7 @@ ALLOWLIST = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          'allowlist.txt')
 SETS = ('yamllint', 'suite', 'corpus', 'extra', 'fuzz')
 # Fewer cases than this means that something went wrong when making them.
-MINIMUM = {'yamllint': 1452, 'suite': 812, 'corpus': 2594, 'extra': 932}
+MINIMUM = {'yamllint': 1452, 'suite': 812, 'corpus': 2594, 'extra': 1620}
 GOOD_EXITS = (0, 1, 2, 255)
 MODES = {'compat': ['--compat'], 'fixed': ['--no-compat'], 'none': []}
 JOBS = os.cpu_count()
@@ -92,22 +92,24 @@ def compare(programs, outputs, rule, stderr=False):
 
 
 COLOR = re.compile(rb'\x1b\[\d*m')
-ONE_LINE = re.compile(rb'(.*?):\d+:\d+: \[error\] syntax error: '
-                      rb'|::error file=(.*?),line=\d+,col=\d+::\d+:\d+ '
-                      rb'syntax error: ')
-UNDER_NAME = re.compile(rb' +\d+:\d+ +error +syntax error: ')
+# A message can have newlines, because it can quote a key.
+FINDING = re.compile(rb'^(?:([^\n]*?):| +)\d+:\d+(?:: \[| +)(?:error|warning)'
+                     rb'(?:\] | +)(syntax error: )?.*? \([a-z-]+\)$',
+                     re.M | re.S)
+GITHUB = re.compile(rb'^::error file=([^\n]*?),line=\d+,col=\d+::\d+:\d+ '
+                    rb'syntax error: ', re.M)
 
 
 def syntax_errors(stdout):
     """The files with a syntax error, in any output format."""
-    found, name = set(), None
-    for line in COLOR.sub(b'', stdout.replace(b'\r\n', b'\n')).split(b'\n'):
-        if match := ONE_LINE.match(line):
-            found.add(match[1] if match[1] is not None else match[2])
-        elif UNDER_NAME.match(line):
-            found.add(name)
-        elif not line.startswith(b' '):
-            name = line
+    text = COLOR.sub(b'', stdout.replace(b'\r\n', b'\n'))
+    found, name, end = set(GITHUB.findall(text)), None, 0
+    for match in FINDING.finditer(text):
+        # What is between two findings is the name of the next file.
+        name = text[end:match.start()].strip(b'\n') or name
+        end = match.end()
+        if match[2]:
+            found.add(name if match[1] is None else match[1])
     return found
 
 

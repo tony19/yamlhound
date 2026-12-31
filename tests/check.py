@@ -10,8 +10,9 @@ import argparse
 import sys
 import time
 
-from run import (MODES, Comparison, Judge, Program, Report, add_case_options,
-                 choose, run_all, start)
+import growth
+from run import (MODES, SETS, Comparison, Judge, Program, Report,
+                 add_case_options, choose, run_all, start)
 
 
 def port_checks(path):
@@ -67,6 +68,11 @@ def main(argv=None):
 
     good = report.show(run_all(selected, programs, args.jobs, args.timeout,
                                Judge(programs, comparisons), stop))
+    # Only for a complete check of one port.
+    if (good or not args.stop_early) and not (
+            args.other or args.only or args.sample or programs[-1].python or
+            args.sets != ','.join(SETS)):
+        good = growth.check(args.port) and good
     print(f'{"passed" if good else "FAILED"} in '
           f'{time.monotonic() - started:.1f}s')
     return 0 if good else 1

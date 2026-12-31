@@ -169,5 +169,5 @@ So a bad regular expression in a base file is an error even if the extending fil
 |---|---|---|
 | `yamlhound -=x` | Python's argument parser crashes | A usage error |
 | `extends: Default`, on a disk that ignores case | Finds the built-in `default` | Only the exact names `default` and `relaxed` are built in. Anything else is a path. |
-| Integers in configs beyond 10^36, or below -10^36 | Exact | Cut to that value. No rule can tell the difference. |
+| Integers in configs beyond 10^36, or below -10^36 | Exact | Cut to that value. It only shows where a message repeats the number, such as `expected 1000…` from `indentation`. |
 | Very large files | Limited by memory | A port may have a size limit, which it must document. A larger file is reported like one that can't be read: `[Errno 27] File too large: REPR`. |
