@@ -18,7 +18,7 @@ use regex::bytes::{Regex, RegexBuilder};
 use crate::text;
 use crate::unicode::{self, DIGIT, WORD};
 
-const MAX_REPEAT: u32 = 1000;
+const MAX_SIZE: u64 = 1000;
 const MAX_DEPTH: u32 = 50;
 const MAX_CHAR: u32 = 0x10_ffff;
 /// Stands for a newline at the very end.
@@ -59,7 +59,9 @@ impl Pattern {
         if parser.at < parser.text.len() {
             return Err(Unsupported);
         }
-        check_repeats(&tree, 1)?;
+        if size(&tree) > MAX_SIZE {
+            return Err(Unsupported);
+        }
 
         let is_tagged = parser.has_boundary;
         let mut out = String::new();
@@ -319,21 +321,21 @@ fn number(digits: &[u32]) -> Result<u32> {
     })
 }
 
-/// Limits what `{m,n}` expands to, counting nested ones together.
-fn check_repeats(node: &Node, copies: u32) -> Result<()> {
+/// How much `{m,n}` makes the pattern grow. REGEX.md has the rules.
+fn size(node: &Node) -> u64 {
     match node {
         Node::Repeat(item, least, most) => {
-            let copies = copies * (*least).max(most.unwrap_or(0)).max(1);
-            if copies > MAX_REPEAT {
-                return Err(Unsupported);
+            let largest = (*least).max(most.unwrap_or(0));
+            match (largest, size(item)) {
+                (0 | 1, inner) => inner,
+                (_, inner) => inner.max(1).saturating_mul(largest.into()),
             }
-            check_repeats(item, copies)
         }
         Node::Any(branches) => {
-            let mut nodes = branches.iter().flatten();
-            nodes.try_for_each(|node| check_repeats(node, copies))
+            let nodes = branches.iter().flatten();
+            nodes.fold(0, |sum, node| size(node).saturating_add(sum))
         }
-        _ => Ok(()),
+        _ => 0,
     }
 }
 
@@ -507,6 +509,11 @@ mod tests {
             "a{2,1}",
             "a{1001}",
             "(a{40}){40}",
+            r"\w{600}\w{600}",
+            "a{600}|b{600}",
+            "a{1000}(b{2})?",
+            "(a{10}b{11}){50}",
+            "(a{501}){2}",
             "a{99999}",
             "(a|*)",
             &deep,
@@ -515,7 +522,16 @@ mod tests {
             assert_eq!(result, Err(Unsupported), "{pattern:?}");
         }
         let nested = "(".repeat(50) + &")".repeat(50);
-        for pattern in ["a{1000}", "(a{40}){25}", r"\w{1000}", &nested] {
+        for pattern in [
+            "a{1000}",
+            "(a{20}){50}",
+            r"\w{1000}",
+            "(ab{20}c){50}",
+            "(a*b+){1000}",
+            "a{500}b*c{500}d{1}e{,1}",
+            "(a{1000}){0}(a?)*",
+            &nested,
+        ] {
             assert!(Pattern::new(pattern.as_bytes()).is_ok(), "{pattern:?}");
         }
     }

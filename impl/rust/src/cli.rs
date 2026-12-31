@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -25,9 +25,6 @@ const EXIT_USAGE: u8 = 2;
 
 /// More threads than this never help.
 const MAX_THREADS: usize = 256;
-
-/// Output is written in pieces of about this size.
-const BUFFER_SIZE: usize = 64 * 1024;
 
 pub fn main() -> ExitCode {
     let args: Vec<Vec<u8>> = env::args_os()
@@ -59,9 +56,8 @@ pub fn main() -> ExitCode {
 }
 
 fn print(text: &[u8]) -> ExitCode {
-    let mut stdout = Output::new();
-    stdout.add(text);
-    stdout.finish(ExitCode::SUCCESS)
+    write_stdout(text);
+    ExitCode::SUCCESS
 }
 
 fn print_error(message: &[u8]) {
@@ -72,43 +68,21 @@ fn print_error(message: &[u8]) {
     let _ = io::stderr().write_all(&out);
 }
 
-/// Buffered stdout. After an error, such as a closed pipe, it writes nothing.
-struct Output {
-    buffer: Vec<u8>,
-    failed: bool,
+/// Ends the program at once, even if other threads are still busy.
+fn stop() -> ! {
+    process::exit(EXIT_ERROR.into())
 }
 
-impl Output {
-    fn new() -> Self {
-        Output {
-            buffer: Vec::new(),
-            failed: false,
+/// Writes everything with one system call, if the system can. If it fails, the
+/// program ends: nobody would see the rest.
+fn write_stdout(text: &[u8]) {
+    let mut stdout = io::stdout().lock();
+    let result = stdout.write_all(text).and_then(|()| stdout.flush());
+    if let Err(e) = result {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            print_error(&files::error_message(&e, None));
         }
-    }
-
-    fn add(&mut self, text: &[u8]) {
-        self.buffer.extend(text);
-        if self.buffer.len() >= BUFFER_SIZE {
-            self.flush();
-        }
-    }
-
-    fn flush(&mut self) {
-        if !self.failed {
-            let mut stdout = io::stdout().lock();
-            let result = stdout.write_all(&self.buffer).and_then(|()| stdout.flush());
-            self.failed = result.is_err();
-        }
-        self.buffer.clear();
-    }
-
-    fn finish(mut self, code: ExitCode) -> ExitCode {
-        self.flush();
-        if self.failed {
-            ExitCode::from(EXIT_ERROR)
-        } else {
-            code
-        }
+        stop();
     }
 }
 
@@ -143,7 +117,7 @@ fn load_config(args: &Args) -> Result<(Config, Option<Encoding>), Vec<u8>> {
     if let Some(path) = find_project_config() {
         return load(Origin::File(&path));
     }
-    let path = user_config();
+    let path = user_config()?;
     if path.is_file() {
         return load(Origin::File(&path));
     }
@@ -190,24 +164,27 @@ fn normalize(path: &Path) -> PathBuf {
     result
 }
 
-fn user_config() -> PathBuf {
+fn user_config() -> Result<PathBuf, Vec<u8>> {
     if let Some(path) = env::var_os("YAMLLINT_CONFIG_FILE") {
-        return expand_home(path.into_vec());
+        let path = path.into_vec();
+        let start = path.split(|&b| b == b'/').next().unwrap_or_default();
+        if start.starts_with(b"~") && start != b"~" {
+            let end = b" in YAMLLINT_CONFIG_FILE is not supported";
+            return Err([&text::from_os(start), &end[..]].concat());
+        }
+        return Ok(expand_home(path));
     }
-    match env::var_os("XDG_CONFIG_HOME") {
+    Ok(match env::var_os("XDG_CONFIG_HOME") {
         Some(folder) => Path::new(&folder).join("yamllint/config"),
         None => expand_home(b"~/.config/yamllint/config".to_vec()),
-    }
+    })
 }
 
-/// Replaces a `~` at the start. Other users' folders (`~name`) aren't known.
+/// Replaces a `~` at the start.
 fn expand_home(path: Vec<u8>) -> PathBuf {
     let Some(rest) = path.strip_prefix(b"~") else {
         return files::path_from_bytes(path);
     };
-    if !rest.is_empty() && rest[0] != b'/' {
-        return files::path_from_bytes(path);
-    }
     let home = env::var_os("HOME").or_else(|| env::home_dir().map(OsString::from));
     let Some(home) = home else {
         return files::path_from_bytes(path);
@@ -226,17 +203,18 @@ fn expand_home(path: Vec<u8>) -> PathBuf {
 // Linting
 
 fn run(args: &Args, config: &Config, encoding: Option<Encoding>) -> ExitCode {
-    let mut out = Output::new();
     let files = find_files(&args.files, config);
     if args.list_files {
+        let mut out = Vec::new();
         for file in files {
-            let name = text::from_os(file.as_os_str().as_bytes());
-            if !config.is_file_ignored(&name) {
-                out.add(file.as_os_str().as_bytes());
-                out.add(b"\n");
+            let path = file.as_os_str().as_bytes();
+            if !config.is_file_ignored(&text::from_os(path)) {
+                out.extend(path);
+                out.push(b'\n');
             }
         }
-        return out.finish(ExitCode::SUCCESS);
+        write_stdout(&out);
+        return ExitCode::SUCCESS;
     }
 
     let linter = FileLinter {
@@ -247,34 +225,31 @@ fn run(args: &Args, config: &Config, encoding: Option<Encoding>) -> ExitCode {
     };
     let jobs = args.jobs.unwrap_or(1).min(files.len()).min(MAX_THREADS);
     let mut highest = None;
-    let mut add = |result: FileResult| match result {
+    let mut show = |result: FileResult| match result {
         Ok((text, level)) => {
-            out.add(&text);
+            write_stdout(&text);
             highest = highest.max(level);
-            true
         }
         Err(message) => {
-            out.flush();
             print_error(&message);
-            false
+            stop();
         }
     };
-    let mut is_complete = if jobs > 1 {
-        lint_in_parallel(&linter, &files, jobs, &mut add)
+    if jobs > 1 {
+        lint_in_parallel(&linter, &files, jobs, &mut show);
     } else {
-        files.iter().all(|file| add(linter.lint_file(file)))
-    };
-    if is_complete && args.stdin {
-        is_complete = add(linter.lint_stdin());
+        for file in &files {
+            show(linter.lint_file(file));
+        }
     }
-    if !is_complete {
-        return out.finish(ExitCode::from(EXIT_ERROR));
+    if args.stdin {
+        show(linter.lint_stdin());
     }
-    out.finish(match highest {
+    match highest {
         Some(Severity::Error) => ExitCode::from(1),
         Some(Severity::Warning) if args.strict => ExitCode::from(2),
         _ => ExitCode::SUCCESS,
-    })
+    }
 }
 
 fn find_files(items: &[Vec<u8>], config: &Config) -> Vec<PathBuf> {
@@ -355,20 +330,18 @@ impl FileLinter<'_> {
     }
 }
 
-/// Lints with several threads, and hands over the results in the order of the
-/// files. Stops when `add` returns false, and then returns false.
+/// Lints with several threads, and shows the results in the order of the files.
 fn lint_in_parallel(
     linter: &FileLinter,
     files: &[PathBuf],
     jobs: usize,
-    add: &mut impl FnMut(FileResult) -> bool,
-) -> bool {
+    show: &mut impl FnMut(FileResult),
+) {
     let next = AtomicUsize::new(0);
     let work = |results: mpsc::Sender<(usize, FileResult)>| {
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(file) = files.get(index) else { return };
-            // Nobody listens any more after an error.
             if results.send((index, linter.lint_file(file))).is_err() {
                 return;
             }
@@ -400,10 +373,7 @@ fn lint_in_parallel(
                     Err(_) => break linter.lint_file(file),
                 };
             };
-            if !add(result) {
-                return false;
-            }
+            show(result);
         }
-        true
-    })
+    });
 }

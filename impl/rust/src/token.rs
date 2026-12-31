@@ -37,6 +37,8 @@ pub enum Kind {
     Anchor,
     Tag,
     Scalar,
+    /// Marks where a key may start in the scanner. It is never handed out.
+    MaybeKey,
 }
 
 impl Kind {
@@ -63,6 +65,7 @@ impl Kind {
             Kind::Anchor => "<anchor>",
             Kind::Tag => "<tag>",
             Kind::Scalar => "<scalar>",
+            Kind::MaybeKey => "",
         }
     }
 }

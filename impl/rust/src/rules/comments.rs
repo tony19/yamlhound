@@ -52,11 +52,7 @@ impl CommentRule for CommentsIndentation {
         };
         let mut prev_indent = next_indent;
         if !is_first {
-            let line = &comment.src.bytes[..before.start.at()];
-            let start = line.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-            let line = &comment.src.bytes[start..];
-            let indent = line.iter().take_while(|&&b| b == b' ').count();
-            prev_indent = prev_indent.max(indent);
+            prev_indent = prev_indent.max(comment.indent_before as usize);
         }
         if let Some((column, false)) = comment.previous {
             prev_indent = column as usize - 1;

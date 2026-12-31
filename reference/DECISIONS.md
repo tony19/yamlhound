@@ -155,7 +155,7 @@ So a bad regular expression in a base file is an error even if the extending fil
 
 **D28. `-j`** needs a whole number above 0, in ASCII digits. Anything else is a usage error, exit code 2.
 
-**D34. Writing to stdout can fail,** for example because the disk is full. Unless the reason is a closed pipe, the system's error is printed like other file errors but without a path, such as `[Errno 28] No space left on device`, and the exit code is 255. Nothing more is written, and it is the only error: write the results of earlier files before reporting that a file can't be read, and if that fails, report only the failed write. This also applies to `--list-files`, `--help` and `--version`. If stdout isn't open at all, nothing is written and the exit code is as usual, as in the original.
+**D34. Writing to stdout can fail,** for example because the disk is full. Unless the reason is a closed pipe, the system's error is printed like other file errors but without a path, such as `[Errno 28] No space left on device`, and the exit code is 255. Nothing more is written, and it is the only error: write the results of earlier files before reporting that a file can't be read, and if that fails, report only the failed write. This also applies to `--list-files`, `--help` and `--version`. If stdout isn't open at all, nothing is written and the exit code is as usual, as in the original. A stdout that was opened only for reading is an exception: the ports may treat it as closed, because Rust's standard library hides that error.
 
 **D29. Shortened options.** `--n`, `--no` and `--no-` mean `--no-warnings`, and `--c`, `--co` and `--con` are still ambiguous. New: `--com` and longer mean `--compat`, `--no-c` and longer mean `--no-compat`.
 

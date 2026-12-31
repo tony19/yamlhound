@@ -47,7 +47,8 @@ impl TokenRule for Rule<'_> {
             Kind::StreamStart | Kind::DocumentStart | Kind::DocumentEnd
         ) {
             self.anchors.clear();
-            self.index.clear();
+            // Not clear(): that takes time for all the space that was ever used.
+            self.index = HashMap::new();
         }
 
         let known = match token.kind {

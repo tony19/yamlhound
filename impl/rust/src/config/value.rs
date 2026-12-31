@@ -18,6 +18,8 @@ use crate::token::Mark;
 
 /// More collections than this inside each other are an error (D24).
 const MAX_NESTED: usize = 491;
+/// How many mappings can be merged into each other in a chain.
+const MAX_MERGE_DEPTH: usize = 490;
 const MAX_BASE60_PLACES: usize = 1000;
 
 pub type Id = usize;
@@ -114,6 +116,7 @@ pub enum LoadError {
     /// A character that YAML forbids.
     Forbidden(u32),
     NestedTooDeeply,
+    MergedTooDeeply,
     InvalidValue,
 }
 
@@ -197,12 +200,21 @@ enum Content {
     Mapping(Vec<(NodeId, NodeId)>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Depth {
+    Unknown,
+    /// Being worked out.
+    Open,
+    Known(usize),
+}
+
 #[derive(Debug)]
 struct Node {
     tag: Tag,
     content: Content,
     start: Mark,
     is_flattened: bool,
+    merge_depth: Depth,
     /// The value made from it.
     value: Option<Id>,
 }
@@ -321,6 +333,7 @@ impl Composer<'_> {
             content,
             start: event.start,
             is_flattened: false,
+            merge_depth: Depth::Unknown,
             value: None,
         });
         if let Some(name) = anchor {
@@ -521,7 +534,11 @@ impl Constructor<'_> {
     }
 
     /// Replaces the merge keys `<<` of a mapping, and makes `=` an ordinary key.
+    /// The merge depth is limited, so this can call itself.
     fn flatten(&mut self, id: NodeId) -> Result<()> {
+        if self.merge_depth(id) > MAX_MERGE_DEPTH {
+            return Err(LoadError::MergedTooDeeply);
+        }
         let Content::Mapping(mut items) = self.nodes[id].content.clone() else {
             return Ok(());
         };
@@ -533,36 +550,29 @@ impl Constructor<'_> {
                 self.nodes[key].tag = Tag::Implicit(Implicit::Str);
             }
         }
-        // Of merge keys with the same text, the last one counts.
-        let mut merges: Vec<(Vec<u8>, NodeId)> = Vec::new();
-        for &(key, value) in &items {
-            if self.nodes[key].tag != Tag::Implicit(Implicit::Merge) {
-                continue;
-            }
-            let Content::Scalar(text) = &self.nodes[key].content else {
-                return Err(LoadError::InvalidValue);
-            };
-            match merges.iter_mut().find(|(other, _)| other == text) {
-                Some(merge) => merge.1 = value,
-                None => merges.push((text.clone(), value)),
-            }
+        let is_merge = |node: &Node| node.tag == Tag::Implicit(Implicit::Merge);
+        let has_complex_key = items.iter().any(|&(key, _)| {
+            let key = &self.nodes[key];
+            is_merge(key) && !matches!(key.content, Content::Scalar(_))
+        });
+        if has_complex_key {
+            return Err(LoadError::InvalidValue);
         }
+        let merges = self.merge_values(&items);
         if merges.is_empty() {
             return Ok(());
         }
-        items.retain(|(key, _)| self.nodes[*key].tag != Tag::Implicit(Implicit::Merge));
+        items.retain(|&(key, _)| !is_merge(&self.nodes[key]));
         self.nodes[id].content = Content::Mapping(items.clone());
 
         let mut merged = Vec::new();
         let mut seen = HashSet::new();
-        for (_, value) in merges {
+        for value in merges {
             let sources = match &self.nodes[value].content {
                 Content::Mapping(_) => vec![value],
                 Content::Sequence(sources) => sources.iter().rev().copied().collect(),
                 Content::Scalar(_) => {
-                    let problem =
-                        "expected a mapping or list of mappings for merging, but found scalar";
-                    return error(self.nodes[value].start, problem);
+                    return self.wrong_kind(value, "a mapping or list of mappings for merging");
                 }
             };
             for source in sources {
@@ -578,6 +588,86 @@ impl Constructor<'_> {
         merged.extend(items);
         self.nodes[id].content = Content::Mapping(merged);
         Ok(())
+    }
+
+    /// The values of the merge keys. Of keys with the same text, only the last one
+    /// counts.
+    fn merge_values(&self, items: &[(NodeId, NodeId)]) -> Vec<NodeId> {
+        let mut values = Vec::new();
+        let mut places: HashMap<&[u8], usize> = HashMap::new();
+        for &(key, value) in items {
+            let key = &self.nodes[key];
+            if key.tag != Tag::Implicit(Implicit::Merge) {
+                continue;
+            }
+            if let Content::Scalar(text) = &key.content {
+                if let Some(&place) = places.get(text.as_slice()) {
+                    values[place] = value;
+                    continue;
+                }
+                places.insert(text, values.len());
+            }
+            values.push(value);
+        }
+        values
+    }
+
+    /// 0 without merge keys, or else 1 more than that of the deepest mapping that
+    /// is merged, before any merging (D32). `usize::MAX` if a mapping merges
+    /// itself. A chain can be long, so this doesn't call itself.
+    fn merge_depth(&mut self, id: NodeId) -> usize {
+        let mut open = vec![id];
+        while let Some(&current) = open.last() {
+            match self.nodes[current].merge_depth {
+                Depth::Known(_) => {
+                    open.pop();
+                }
+                Depth::Unknown => {
+                    self.nodes[current].merge_depth = Depth::Open;
+                    let inner = self.merged_mappings(current).unwrap_or_default();
+                    let is_new = |id: &NodeId| self.nodes[*id].merge_depth == Depth::Unknown;
+                    open.extend(inner.into_iter().filter(is_new));
+                }
+                Depth::Open => {
+                    let depth = self.merged_mappings(current).map_or(0, |inner| {
+                        let depths = inner
+                            .into_iter()
+                            .map(|id| match self.nodes[id].merge_depth {
+                                Depth::Known(depth) => depth,
+                                // It is still waiting for this one.
+                                _ => usize::MAX,
+                            });
+                        depths.max().unwrap_or(0).saturating_add(1)
+                    });
+                    self.nodes[current].merge_depth = Depth::Known(depth);
+                    open.pop();
+                }
+            }
+        }
+        match self.nodes[id].merge_depth {
+            Depth::Known(depth) => depth,
+            _ => 0,
+        }
+    }
+
+    /// The mappings that are merged into this one. `None` without a merge key.
+    fn merged_mappings(&self, id: NodeId) -> Option<Vec<NodeId>> {
+        let Content::Mapping(items) = &self.nodes[id].content else {
+            return None;
+        };
+        let values = self.merge_values(items);
+        if values.is_empty() {
+            return None;
+        }
+        let mut found = Vec::new();
+        for value in values {
+            match &self.nodes[value].content {
+                Content::Sequence(items) => found.extend(items),
+                _ => found.push(value),
+            }
+        }
+        found.retain(|&id| matches!(self.nodes[id].content, Content::Mapping(_)));
+        Some(found)
     }
 }
 

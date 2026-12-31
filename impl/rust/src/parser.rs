@@ -247,7 +247,8 @@ impl<'a> Parser<'a> {
     }
 
     fn implicit_document(&mut self) -> Result<Event> {
-        self.tag_handles.clear();
+        // Not clear(): that takes time for all the space that was ever used.
+        self.tag_handles = HashMap::new();
         self.add_default_tags();
         self.states.push(State::DocumentEnd);
         self.state = State::BlockNode;
@@ -303,7 +304,7 @@ impl<'a> Parser<'a> {
 
     fn process_directives(&mut self) -> Result<()> {
         let mut has_version = false;
-        self.tag_handles.clear();
+        self.tag_handles = HashMap::new();
         while let Some(directive) = self.take_if(Kind::Directive)? {
             let error = |problem: &'static str| Err(SyntaxError::new(directive.start, problem));
             match directive.style {
@@ -620,6 +621,15 @@ mod tests {
         for text in ["a: 1\n\tb: 2", "-\t- a", "a: b: c", "{a: b", "a:\n\t- b"] {
             assert_ne!(check(text, false), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn tag_handles_are_dropped() {
+        let tags: String = (0..1000).map(|i| format!("%TAG !a{i}! t:x\n")).collect();
+        let bytes = [tags.as_bytes(), b"---\n---\n\0"].concat();
+        let mut parser = Parser::new(Scanner::new(Source::new(&bytes, true)));
+        while let Ok(Some(_)) = parser.next_event() {}
+        assert!(parser.tag_handles.capacity() < 100);
     }
 
     #[test]

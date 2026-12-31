@@ -51,7 +51,7 @@ fn check_size(data: Vec<u8>) -> io::Result<Vec<u8>> {
 const EFBIG: i32 = 27;
 
 /// `[Errno 2] No such file or directory: 'path'`
-fn error_message(error: &io::Error, path: Option<&Path>) -> Vec<u8> {
+pub fn error_message(error: &io::Error, path: Option<&Path>) -> Vec<u8> {
     let code = error.raw_os_error().unwrap_or(0);
     let text = error.to_string();
     let text = text.strip_suffix(&format!(" (os error {code})"));

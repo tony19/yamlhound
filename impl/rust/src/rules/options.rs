@@ -1,6 +1,8 @@
 //! The options of every rule: names, types and defaults, as in yamllint's
 //! `CONF` and `DEFAULT`.
 
+use std::collections::HashMap;
+
 use super::collections::{BRACES, BRACKETS, Forbid};
 use super::indentation::IndentSequences;
 use super::quoted_strings::{QuoteType, Required};
@@ -9,7 +11,7 @@ use super::{
     CommentRule, Int, LineRule, RuleId, TokenRule, anchors, collections, comments, indentation,
     keys, lines, quoted_strings, simple, spaces, values,
 };
-use crate::pattern::{Pattern, Unsupported};
+use crate::pattern::Pattern;
 
 /// An option's value in a config, as far as rules can use it.
 #[derive(Clone, Debug)]
@@ -396,15 +398,18 @@ pub enum Checker<'o> {
 }
 
 /// Reads validated options.
-struct Reader<F>(F);
+struct Reader<'p, F> {
+    get: F,
+    patterns: &'p HashMap<Vec<u8>, Pattern>,
+}
 
-impl<F: Fn(&str) -> Value> Reader<F> {
+impl<F: Fn(&str) -> Value> Reader<'_, F> {
     fn flag(&self, name: &str) -> bool {
-        matches!((self.0)(name), Value::Bool(true))
+        matches!((self.get)(name), Value::Bool(true))
     }
 
     fn int(&self, name: &str) -> Int {
-        match (self.0)(name) {
+        match (self.get)(name) {
             Value::Bool(b) => Int {
                 value: i128::from(b),
                 is_bool: true,
@@ -415,14 +420,14 @@ impl<F: Fn(&str) -> Value> Reader<F> {
     }
 
     fn text(&self, name: &str) -> Vec<u8> {
-        match (self.0)(name) {
+        match (self.get)(name) {
             Value::Str(s) => s,
             _ => Vec::new(),
         }
     }
 
     fn strings(&self, name: &str) -> Vec<Vec<u8>> {
-        let Value::List(items) = (self.0)(name) else {
+        let Value::List(items) = (self.get)(name) else {
             return Vec::new();
         };
         let strings = items.into_iter().filter_map(|item| match item {
@@ -432,13 +437,15 @@ impl<F: Fn(&str) -> Value> Reader<F> {
         strings.collect()
     }
 
-    fn patterns(&self, name: &str) -> Result<Vec<Pattern>, Unsupported> {
-        self.strings(name).iter().map(|p| Pattern::new(p)).collect()
+    fn patterns(&self, name: &str) -> Vec<Pattern> {
+        let texts = self.strings(name).into_iter();
+        let patterns = texts.filter_map(|text| self.patterns.get(&text));
+        patterns.cloned().collect()
     }
 
     fn collection(&self) -> collections::Options {
         collections::Options {
-            forbid: match (self.0)("forbid") {
+            forbid: match (self.get)("forbid") {
                 Value::Bool(true) => Forbid::Yes,
                 Value::Str(_) => Forbid::NonEmpty,
                 _ => Forbid::No,
@@ -453,9 +460,14 @@ impl<F: Fn(&str) -> Value> Reader<F> {
 
 impl Options {
     /// Reads options that `validate` accepted, with the defaults filled in.
-    pub fn new(rule: RuleId, get: impl Fn(&str) -> Value) -> Result<Self, Unsupported> {
-        let conf = Reader(get);
-        Ok(match rule {
+    /// `patterns` has all their regular expressions by text.
+    pub fn new(
+        rule: RuleId,
+        get: impl Fn(&str) -> Value,
+        patterns: &HashMap<Vec<u8>, Pattern>,
+    ) -> Self {
+        let conf = Reader { get, patterns };
+        match rule {
             RuleId::Anchors => Options::Anchors(anchors::Options {
                 forbid_undeclared: conf.flag("forbid-undeclared-aliases"),
                 forbid_duplicated: conf.flag("forbid-duplicated-anchors"),
@@ -504,11 +516,11 @@ impl Options {
                 max_after: conf.int("max-spaces-after"),
             }),
             RuleId::Indentation => Options::Indentation(indentation::Options {
-                spaces: match (conf.0)("spaces") {
+                spaces: match (conf.get)("spaces") {
                     Value::Int(_) => Some(conf.int("spaces")),
                     _ => None,
                 },
-                indent_sequences: match (conf.0)("indent-sequences") {
+                indent_sequences: match (conf.get)("indent-sequences") {
                     Value::Bool(true) => IndentSequences::Yes,
                     Value::Str(s) if s == b"whatever" => IndentSequences::Whatever,
                     Value::Str(_) => IndentSequences::Consistent,
@@ -520,7 +532,7 @@ impl Options {
                 forbid_duplicated_merge_keys: conf.flag("forbid-duplicated-merge-keys"),
             }),
             RuleId::KeyOrdering => Options::KeyOrdering(keys::KeyOrdering {
-                ignored_keys: conf.patterns("ignored-keys")?,
+                ignored_keys: conf.patterns("ignored-keys"),
             }),
             RuleId::LineLength => Options::LineLength(lines::LineLength {
                 max: conf.int("max"),
@@ -547,14 +559,14 @@ impl Options {
                     b"consistent" => QuoteType::Consistent,
                     _ => QuoteType::Any,
                 },
-                required: match (conf.0)("required") {
+                required: match (conf.get)("required") {
                     Value::Bool(true) => Required::Yes,
                     Value::Bool(false) => Required::No,
                     Value::Str(_) => Required::OnlyWhenNeeded,
                     _ => Required::Neither,
                 },
-                extra_required: conf.patterns("extra-required")?,
-                extra_allowed: conf.patterns("extra-allowed")?,
+                extra_required: conf.patterns("extra-required"),
+                extra_allowed: conf.patterns("extra-allowed"),
                 allow_quoted_quotes: conf.flag("allow-quoted-quotes"),
                 check_keys: conf.flag("check-keys"),
             }),
@@ -567,7 +579,7 @@ impl Options {
                 },
                 check_keys: conf.flag("check-keys"),
             }),
-        })
+        }
     }
 
     pub fn checker(&self) -> Checker<'_> {

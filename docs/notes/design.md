@@ -13,6 +13,8 @@ How the Rust port works, for whoever writes the Blood one. Results are defined b
 - **Token.** A kind, a style, a few flags, and a start and end mark: 36 bytes and no pointer. Names, tags and
   scalar text are read from the buffer when a rule needs them. `scalar.rs` works out a scalar's value only if its text
   has escapes or line breaks.
+- **Size limit.** Because of the 32-bit positions, files over 2,863,311,519 bytes are refused with
+  `[Errno 27] File too large` (D35).
 - **Problem.** Its text is static, unless it contains a number or a name.
 
 ## One file, step by step (`lint.rs`)
@@ -30,6 +32,12 @@ held back until that is known. If an error comes first, the token never appears.
 after the current one, so it stops two tokens earlier. The scanner must remember its error, because
 trying again after one would go on behind it.
 
+**Possible keys.** YAML shows only at the `:` that a key began earlier, and then a `Key` token has to go in front of it.
+A key that can be long (in fixed mode, inside `{}`) may have any number of tokens after it by then. So the scanner adds a
+`MaybeKey` token where one may start, and the `:` turns it into `Key`. Unused ones are left out when tokens are handed
+out: `tokens` starts with those handed out, then has a gap, then those still waiting, and handing one out moves it to the
+front of the gap. All other keys have at most 1,024 characters on one line, so their `Key` is simply inserted.
+
 ## Modes and fallback
 
 `Source.compat` is the only switch. Small differences test it in place. Where the rules differ a lot (moving to the
@@ -43,13 +51,23 @@ in fixed mode, and never again for the rules.
 ## Threads
 
 Each thread takes the next file number from a shared counter, lints that file and sends back finished output. The main
-thread writes the results in order, keeping early ones in a map. It stops at the first file that can't be read. The
-config is shared and never changes. Everything else belongs to one file, so nothing can leak between files.
+thread writes the results in order, keeping early ones in a map. The config is shared and never changes. Everything else
+belongs to one file, so nothing can leak between files.
+
+**Output.** Each file with problems is one write, without a buffer that spans files. At the first file that can't be
+read, or if writing fails, the main thread prints the error and ends the program directly. It doesn't wait for the other
+threads, which may be stuck, for example reading a pipe. A closed pipe ends it the same way, but without a message.
 
 ## Config
 
 `config/value.rs` builds values as `yaml.safe_load` does, in a list with numbers as references. That is needed because
 an alias makes two rules share one mapping, and both yamllint's defaults and `extends` change mappings in place.
+
+Merge keys (`<<`) have a depth limit (D32). The depth is worked out first, with a list of open mappings instead of
+recursion. After that, merging can be recursive, because it's at most 490 levels deep.
+
+Every regular expression is compiled once, when its option is checked. The rules get copies of it, which share the
+compiled form.
 
 ## Traps
 
@@ -57,7 +75,11 @@ an alias makes two rules share one mapping, and both yamllint's defaults and `ex
   `\n` only. Ignore patterns use Python's `splitlines()`, which has even more.
 - **Leftover problems.** yamllint only prints problems when a line ends. Those found after the last line are lost.
 - **Crashes.** Where yamllint's rule would crash, the rule reports nothing for that token, including what it had already
-  found there, and its state stays as it was before the token (D21).
+  found there. State isn't rolled back, so a rule must find out about the crash before it changes anything (D21). That
+  is so in all three rules that can crash: `indentation` closes nothing and doesn't set its current line, so the next
+  token still counts as the first in its line. `key-ordering` closes nothing, or doesn't remember the key, but keeps the
+  earlier ones. `line-length` has no state. The message "cannot infer indentation" isn't a crash: `indentation` reports
+  it and keeps the changes made up to there.
 - **Order.** Rules run in the order of the config, after merging: the base file's order, then new rules.
 - **Python values.** `max: true` works as 1 and prints as `True`. `0o17` is 15 in the config, although YAML 1.1 has no
   such number. Error texts use `repr`, whose quotes depend on the content.
@@ -70,5 +92,13 @@ an alias makes two rules share one mapping, and both yamllint's defaults and `ex
 - **Folders.** Files come in the order in which the system lists them, files before subfolders. Links to folders are
   left out.
 - **Options.** Python's argument parser takes shortened options, and file names only in one place.
-- **Speed.** Things that look at the text again for every token or line can become quadratic. The scanner caches such
-  answers (`edge`, `low_line`), and expired keys are dropped from the front of a queue.
+- **Speed.** Work that depends on the whole file, done for each token, comment or line, is quadratic. Where that was a
+  risk:
+  - The scanner caches answers about the text around it (`edge`, `low_line`), and drops expired keys from the front of a
+    queue.
+  - A comment ends at `\n`, but `\r` starts a new one, so the text of a comment can be the rest of the file. Nothing
+    may search for its end. `disable` comments are read piece by piece, and most stop at the first.
+  - `comments-indentation` needs the indentation of the line before. It is worked out once for each gap between tokens.
+  - Emptying a hash table takes time for its capacity, not for what is in it. Tables that are emptied for each document
+    are replaced by new ones.
+  - `steps.rs` counts the steps of such loops in tests.

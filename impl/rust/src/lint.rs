@@ -11,6 +11,7 @@ use crate::rules::{
     Checker, Comment, CommentRule, Level, Line, LineRule, Problem, Report, RuleId, TokenRule, View,
 };
 use crate::scanner::{ErrorKind, Scanner, Source, SyntaxError, unacceptable};
+use crate::steps;
 use crate::text;
 use crate::token::{Kind, Token};
 use crate::unicode;
@@ -258,8 +259,13 @@ impl<'c> Linter<'c> {
         let gap = src.bytes.get(pos..after.start.at()).unwrap_or(&[]);
         let mut column = before.end.col + 1;
         let mut previous = None;
+        let mut indent_before = None;
         for (line, part) in (before.end.line + 1..).zip(gap.split(|&b| b == b'\n')) {
             if let Some(hash) = part.iter().position(|&b| b == b'#') {
+                let is_later_line = line > before.end.line + 1;
+                if is_later_line && indent_before.is_none() {
+                    indent_before = Some(line_indent(src, before.start.at()));
+                }
                 let comment = Comment {
                     src,
                     line,
@@ -268,6 +274,7 @@ impl<'c> Linter<'c> {
                     before,
                     after,
                     previous,
+                    indent_before: indent_before.unwrap_or(0),
                 };
                 self.lines_before(line, lines);
                 self.check_comment(&comment);
@@ -287,7 +294,7 @@ impl<'c> Linter<'c> {
             };
             rule.check.check(comment, &mut report);
         }
-        let text = comment.text();
+        let text = comment.rest();
         if let Some(rules) = directive(text, "# yamllint disable") {
             self.disabled = match rules {
                 Some(rules) => self.disabled | rules & self.enabled,
@@ -309,8 +316,18 @@ impl<'c> Linter<'c> {
     }
 }
 
-/// Reads a comment like `# yamllint disable rule:colons rule:commas`. Returns the
-/// set of rules it names, or `Some(None)` if it names none, which means all.
+/// The spaces at the start of the line, up to `\n`, that has `at` in it.
+fn line_indent(src: &Source, at: usize) -> u32 {
+    let newline = src.bytes[..at].iter().rposition(|&b| b == b'\n');
+    let start = newline.map_or(0, |i| i + 1);
+    steps::add(at - start);
+    let line = &src.bytes[start..];
+    line.iter().take_while(|&&b| b == b' ').count() as u32
+}
+
+/// Reads a comment like `# yamllint disable rule:colons rule:commas`, which ends
+/// at `\n` or the end of `comment`. Returns the set of rules it names, or
+/// `Some(None)` if it names none, which means all.
 fn directive(comment: &[u8], start: &str) -> Option<Option<u32>> {
     let mut rest = comment.strip_prefix(start.as_bytes())?;
     let mut rules = None;
@@ -330,7 +347,19 @@ fn directive(comment: &[u8], start: &str) -> Option<Option<u32>> {
         rules = Some(rules.unwrap_or(0) | bit);
         rest = &after[end..];
     }
-    text::trim_start(rest).is_empty().then_some(rules)
+    loop {
+        steps::add(1);
+        match rest.first() {
+            None | Some(b'\n') => return Some(rules),
+            Some(_) => {
+                let (c, length) = text::char_at(rest, 0);
+                if !unicode::is_space(c) {
+                    return None;
+                }
+                rest = &rest[length..];
+            }
+        }
+    }
 }
 
 struct Lines<'a> {
@@ -452,6 +481,72 @@ mod tests {
             "2:5 wrong indentation: expected 2 but found 4"
         );
         assert_eq!(run("{spaces: 2}", "[\n  a, {\n    b: c\n  }\n]\n"), "");
+    }
+
+    #[test]
+    fn comments_in_linear_time() {
+        let n = 3000;
+        let long_line = format!("---\na: [{}a]\n{}", "a, ".repeat(n), "# c\n".repeat(n));
+        let returns = "a: 1 # yamllint disable-line\r".repeat(n);
+        let config = "extends: default";
+        for text in [long_line, returns] {
+            let steps = steps::count(|| {
+                run(config, text.as_bytes());
+            });
+            assert!(steps < 20 * n, "{steps}");
+        }
+    }
+
+    /// Limits that a slow computer keeps, but quadratic time doesn't.
+    #[test]
+    fn repetitive_input() {
+        let n = 50_000;
+        let anchors: String = (0..n).map(|i| format!("- &a{i} x\n")).collect();
+        let tags: String = (0..n).map(|i| format!("%TAG !a{i}! t:x\n")).collect();
+        let nested = format!("{}a{}}}", "{".repeat(n), "}: b".repeat(n - 1));
+        for text in [
+            nested.clone(),
+            format!("- '{nested}'"),
+            format!("- a: {nested} c"),
+            "{".repeat(n),
+            "[".repeat(n),
+            "a: 1 # c\r".repeat(n),
+            format!("[{}a]\n{}", "a, ".repeat(n), "# c\n".repeat(n)),
+            anchors + &"---\na\n".repeat(n),
+            tags + &"---\n".repeat(n),
+            "a\n".to_string() + &"\u{feff}\n".repeat(n) + "b",
+            "\n".repeat(n) + "\r\n" + &"\n".repeat(n),
+            "]\u{feff}".repeat(n),
+        ] {
+            let config = "extends: default\nrules: {quoted-strings: {required: \
+                          only-when-needed}, anchors: {forbid-unused-anchors: true}, \
+                          key-ordering: enable, line-length: \
+                          {allow-non-breakable-inline-mappings: true}}";
+            for compat in ["", "\ncompat: true"] {
+                let start = std::time::Instant::now();
+                run(&format!("{config}{compat}"), text.as_bytes());
+                let time = start.elapsed();
+                assert!(time.as_secs() < 20, "{time:?} {:?}", &text[..20]);
+            }
+        }
+    }
+
+    #[test]
+    fn state_after_crash() {
+        // `d` still counts as the first token of its line. `c` too, but the first
+        // problem after a syntax error isn't shown.
+        assert_eq!(
+            run("rules: {indentation: enable}", b"] c\n] d\n"),
+            [
+                "1:1 syntax error: expected the node content, but found ']' (syntax)",
+                "2:3 wrong indentation: expected 0 but found 2",
+            ]
+        );
+        let keys = b"b: 1\n\"\\0\": 1\na: 1\nc: 1\n";
+        assert_eq!(
+            run("rules: {key-ordering: enable}", keys),
+            ["3:1 wrong ordering of key \"a\" in mapping"]
+        );
     }
 
     #[test]

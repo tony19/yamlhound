@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
+use crate::steps;
 use crate::text::{self, BOM};
 use crate::token::{Kind, Mark, Style, Token};
 
@@ -130,6 +131,7 @@ impl<'a> Source<'a> {
 #[derive(Clone, Copy)]
 struct PossibleKey {
     level: i64,
+    /// Where its `Key` token goes. A long key has a `MaybeKey` there already.
     token: usize,
     required: bool,
     mark: Mark,
@@ -152,9 +154,11 @@ impl PossibleKeys {
 
 pub struct Scanner<'a> {
     pub src: Source<'a>,
+    /// First the tokens that have been handed out, and from `waiting` on those that
+    /// haven't. Unused `MaybeKey`s are dropped between the two.
     tokens: Vec<Token>,
-    /// How many of `tokens` have been handed out.
     ready: usize,
+    waiting: usize,
     done: bool,
     /// Once there is an error, there are no more tokens.
     error: Option<SyntaxError>,
@@ -192,6 +196,7 @@ impl<'a> Scanner<'a> {
             src,
             tokens: vec![Token::new(Kind::StreamStart, start, start)],
             ready: 0,
+            waiting: 0,
             done: false,
             error: None,
             pos: 0,
@@ -222,10 +227,14 @@ impl<'a> Scanner<'a> {
                 self.error = Some(error);
                 continue;
             }
-            if self.ready == self.tokens.len() {
+            let Some(&token) = self.tokens.get(self.waiting) else {
                 return Ok(None);
+            };
+            self.waiting += 1;
+            if token.kind != Kind::MaybeKey {
+                self.tokens[self.ready] = token;
+                self.ready += 1;
             }
-            self.ready += 1;
         }
         Ok(Some(self.tokens[index]))
     }
@@ -242,13 +251,13 @@ impl<'a> Scanner<'a> {
         if self.done {
             return Ok(false);
         }
-        if self.ready == self.tokens.len() {
+        if self.waiting == self.tokens.len() {
             return Ok(true);
         }
         self.drop_old_keys()?;
         let first = |keys: &PossibleKeys| keys.keys.front().map(|k| k.token);
-        Ok(first(&self.short_keys) == Some(self.ready)
-            || first(&self.long_keys) == Some(self.ready))
+        Ok(first(&self.short_keys) == Some(self.waiting)
+            || first(&self.long_keys) == Some(self.waiting))
     }
 
     // Moving through the text
@@ -405,12 +414,13 @@ impl<'a> Scanner<'a> {
                 mark: self.mark(),
                 marks_before: self.marks,
             };
-            let list = if self.is_long_key_level(self.flow_level) {
-                &mut self.long_keys
+            if self.is_long_key_level(self.flow_level) {
+                self.tokens
+                    .push(Token::new(Kind::MaybeKey, key.mark, key.mark));
+                self.long_keys.keys.push_back(key);
             } else {
-                &mut self.short_keys
-            };
-            list.keys.push_back(key);
+                self.short_keys.keys.push_back(key);
+            }
         }
         Ok(())
     }
@@ -427,14 +437,26 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
-    fn take_possible_key(&mut self) -> Option<PossibleKey> {
-        for list in [&mut self.long_keys, &mut self.short_keys] {
-            if let Some(key) = list.at_level(self.flow_level) {
-                list.keys.pop_back();
-                return Some(key);
-            }
+    /// Adds the tokens for the possible key before a `:`, if there is one.
+    fn use_possible_key(&mut self) -> bool {
+        if let Some(key) = self.long_keys.at_level(self.flow_level) {
+            self.long_keys.keys.pop_back();
+            self.tokens[key.token].kind = Kind::Key;
+            return true;
         }
-        None
+        let Some(key) = self.short_keys.at_level(self.flow_level) else {
+            return false;
+        };
+        self.short_keys.keys.pop_back();
+        // Not many tokens have to move, because a short key has few.
+        steps::add(self.tokens.len() - key.token);
+        let token = Token::new(Kind::Key, key.mark, key.mark);
+        self.tokens.insert(key.token, token);
+        if self.flow_level == 0 && self.add_indent(key.mark.col) {
+            let token = Token::new(Kind::BlockMappingStart, key.mark, key.mark);
+            self.tokens.insert(key.token, token);
+        }
+        true
     }
 
     fn unwind_indent(&mut self, column: i64) {
@@ -799,13 +821,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn fetch_value(&mut self) -> Result<()> {
-        if let Some(key) = self.take_possible_key() {
-            let token = Token::new(Kind::Key, key.mark, key.mark);
-            self.tokens.insert(key.token, token);
-            if self.flow_level == 0 && self.add_indent(key.mark.col) {
-                let token = Token::new(Kind::BlockMappingStart, key.mark, key.mark);
-                self.tokens.insert(key.token, token);
-            }
+        if self.use_possible_key() {
             self.allow_simple_key = false;
         } else {
             if self.flow_level == 0 {
@@ -1537,6 +1553,28 @@ mod tests {
             let text = format!("{}: b", "é".repeat(length));
             assert_eq!(!scan(&text, false).1, is_key, "{length}");
             assert_eq!(!scan(&text, true).1, is_key, "{length}");
+        }
+    }
+
+    #[test]
+    fn long_keys_move_no_tokens() {
+        let n = 5000;
+        let text = format!("{}a{}}}", "{".repeat(n), "}: b".repeat(n - 1));
+        let mut tokens = Vec::new();
+        assert_eq!(steps::count(|| tokens = scan(&text, false).0), 0);
+        // Stream start and end, a scalar in the middle, and 5 for each level.
+        assert_eq!(tokens.len(), 3 + 5 * n - 3);
+        let keys = tokens.iter().filter(|t| t.starts_with("Key")).count();
+        assert_eq!(keys, n - 1);
+        assert!(!tokens.iter().any(|t| t.starts_with("MaybeKey")));
+    }
+
+    #[test]
+    fn short_keys_move_few_tokens() {
+        let text = "- [[[a, b]: c, d]: e, f]: g\n".repeat(1000);
+        for compat in [true, false] {
+            let steps = steps::count(|| assert!(!scan(&text, compat).1));
+            assert!(steps < 100_000, "{steps}");
         }
     }
 

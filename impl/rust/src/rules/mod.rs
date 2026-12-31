@@ -179,8 +179,8 @@ fn with_value(before: &str, value: &[u8], after: &str) -> Vec<u8> {
     [before.as_bytes(), b"\"", value, b"\"", after.as_bytes()].concat()
 }
 
-/// yamllint crashes here. The rule reports nothing for this token, line or
-/// comment, but keeps the changes it made to its state.
+/// yamllint crashes here. The rule reports nothing for this token or line, and
+/// must not have changed its state for it yet (D21).
 pub struct Crash;
 
 pub type Outcome = Result<(), Crash>;
@@ -227,13 +227,16 @@ pub struct Comment<'a> {
     /// Column of the previous comment between the same tokens, and whether it
     /// was inline.
     pub previous: Option<(u32, bool)>,
+    /// How far the line with `before` is indented. Only set for a comment on a
+    /// later line.
+    pub indent_before: u32,
 }
 
 impl<'a> Comment<'a> {
-    pub fn text(&self) -> &'a [u8] {
-        let text = &self.src.text()[self.pos..];
-        let end = text.iter().position(|&b| b == b'\n');
-        &text[..end.unwrap_or(text.len())]
+    /// The rest of the file. The comment ends at `\n`, but searching for that here
+    /// would take quadratic time in a file with only `\r`.
+    pub fn rest(&self) -> &'a [u8] {
+        &self.src.text()[self.pos..]
     }
 
     /// Whether there is a token before it on the line.

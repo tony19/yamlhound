@@ -6,6 +6,7 @@
 mod number;
 mod value;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -68,6 +69,7 @@ impl Config {
             values: Values::default(),
             encoding,
             files: 0,
+            compiled: HashMap::new(),
         };
         let layer = match origin {
             Origin::Text(text) => loader.layer(|_| Ok(text.to_vec())),
@@ -106,6 +108,7 @@ struct Loader {
     values: Values,
     encoding: Option<Encoding>,
     files: usize,
+    compiled: HashMap<Vec<u8>, Pattern>,
 }
 
 impl Loader {
@@ -138,6 +141,7 @@ impl Loader {
             }
             LoadError::Forbidden(c) => invalid(format!("unacceptable character #x{c:04x}")),
             LoadError::NestedTooDeeply => invalid("nested too deeply"),
+            LoadError::MergedTooDeeply => invalid("merged too deeply"),
             LoadError::InvalidValue => invalid_value(),
         })
     }
@@ -298,9 +302,15 @@ impl Loader {
         }
         for (rule, option) in PATTERN_OPTIONS {
             for pattern in self.patterns(&entries, rule, option) {
-                if Pattern::new(pattern).is_err() {
-                    return invalid(rules::unsupported_pattern(rule, option, pattern));
+                if self.compiled.contains_key(&pattern) {
+                    continue;
                 }
+                match Pattern::new(&pattern) {
+                    Ok(compiled) => self.compiled.insert(pattern, compiled),
+                    Err(_) => {
+                        return invalid(rules::unsupported_pattern(rule, option, &pattern));
+                    }
+                };
             }
         }
         Ok(())
@@ -316,13 +326,15 @@ impl Loader {
         entries: &[(Option<Vec<u8>>, Id)],
         rule: RuleId,
         option: &str,
-    ) -> Vec<&[u8]> {
+    ) -> Vec<Vec<u8>> {
         let is_rule = |name: &Option<Vec<u8>>| name.as_deref() == Some(rule.name().as_bytes());
         let options = entries.iter().find(|(name, _)| is_rule(name));
         options
             .and_then(|&(_, value)| self.values.dict(value)?.get(option.as_bytes()))
             .and_then(|patterns| self.values.strings(patterns))
-            .unwrap_or_default()
+            .map_or(Vec::new(), |patterns| {
+                patterns.into_iter().map(<[u8]>::to_vec).collect()
+            })
     }
 
     fn validate_rule(&mut self, rule: RuleId, id: Id) -> Result<()> {
@@ -451,9 +463,10 @@ impl Loader {
                 continue;
             };
             let get = |option: &str| conf.get(option.as_bytes());
-            let options = Options::new(id, |option| {
+            let value = |option: &str| {
                 get(option).map_or(rules::Value::Other, |value| self.option_value(value))
-            });
+            };
+            let options = Options::new(id, value, &self.compiled);
             let level = get("level").and_then(|level| self.values.str(level));
             let ignore = get("ignore").map(|spec| self.values.get(spec));
             rules.push(Rule {
@@ -462,7 +475,7 @@ impl Loader {
                     Some(b"warning") => Level::Warning,
                     _ => Level::Error,
                 },
-                options: options.or_else(|_| invalid_value())?,
+                options,
                 ignore: match ignore {
                     Some(Data::Spec(spec)) => Some(PathSpec::clone(spec)),
                     _ => None,
@@ -595,5 +608,57 @@ mod tests {
         }
         let deep = "a: ".to_string() + &"[".repeat(491) + &"]".repeat(491);
         check_error(&deep, "nested too deeply");
+    }
+
+    /// `&a0 {}`, and then mappings that each merge the one before.
+    fn chain(length: usize, last: &str) -> String {
+        let links = (1..=length).map(|i| format!("  - &a{i} {{k{i}: x, <<: *a{}}}\n", i - 1));
+        let links: String = links.collect();
+        format!("x:\n  - &a0 {{}}\n{links}{last}rules: {{}}\n")
+    }
+
+    #[test]
+    fn merge_depth() {
+        assert!(load(&chain(490, "")).is_ok());
+        assert!(load(&chain(489, "<<: *a489\n")).is_ok());
+        for (length, last) in [
+            (491, ""),
+            (490, "<<: *a490\n"),
+            (490, "<<: [{}, *a490]\n"),
+            (100_000, ""),
+            // Merged from the end, before the others are.
+            (100_000, "<<: *a100000\n"),
+        ] {
+            check_error(&chain(length, last), "merged too deeply");
+        }
+        check_error("&a {<<: *a, rules: {}}", "merged too deeply");
+        check_error(
+            "x: &a {y: &b {<<: *a}, <<: *b}\nrules: {}",
+            "merged too deeply",
+        );
+        // Of two merge keys, the first doesn't count.
+        assert!(load("&a {<<: *a, <<: {}, rules: {}}").is_ok());
+        assert!(load("{<<: [], rules: {}}").is_ok());
+    }
+
+    #[test]
+    fn patterns_are_compiled_once() {
+        let mut loader = Loader {
+            values: Values::default(),
+            encoding: None,
+            files: 0,
+            compiled: HashMap::new(),
+        };
+        let text = "rules: {key-ordering: {ignored-keys: [a, b, a]}, \
+                    quoted-strings: {required: false, extra-required: [b, c]}}";
+        let layer = loader.layer(|_| Ok(text.as_bytes().to_vec())).ok().unwrap();
+        assert_eq!(loader.compiled.len(), 3);
+        let config = loader.finish(layer).unwrap();
+        assert!(
+            format!("{:?}", config.rules[0].options)
+                .matches("Regex(")
+                .count()
+                == 3
+        );
     }
 }
