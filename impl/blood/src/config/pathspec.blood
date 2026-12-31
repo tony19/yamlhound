@@ -1,0 +1,317 @@
+/// File patterns as in `.gitignore`, with the results of Python's pathspec.
+///
+/// pathspec turns a pattern into a regular expression, and it matters which of several possible
+/// matches that finds first. So this makes a small program for each pattern and runs it in the same
+/// order, but tries nothing twice.
+namespace yamlhound
+
+/// Why a pattern isn't used.
+@derive(Copy, Eq)
+pub enum Unusable {
+    /// It is blank or a comment, or has a `[` without `]`.
+    Skip
+    Invalid
+}
+
+/// The first line that isn't a valid pattern.
+pub struct BadPattern { line: Vec<u8> }
+
+/// The first and last of some characters.
+@derive(Copy, Eq)
+struct CharRange {
+    first: u32
+    last: u32
+}
+
+enum Op {
+    /// One character that is, or isn't, in the ranges.
+    Char(bool, Vec<CharRange>)
+    /// Go on at the first place, or else at the second.
+    Either(u64, u64)
+    /// The end, or just before a newline that ends the text.
+    AtEnd
+    /// Found. If it says that this is in a directory, it counts less than a match of the file itself.
+    Found(bool)
+}
+
+struct PathPattern {
+    ops: Vec<Op>
+    include: bool
+}
+
+pub struct PathSpec { priv patterns: Vec<PathPattern> = [] }
+
+pub fn PathSpec.new(lines: [Vec<u8>]) -> PathSpec fails { BadPattern } {
+    let spec = PathSpec {}
+    for line in lines {
+        let pattern = compile_path(line) catch {
+            Unusable.Skip => continue
+            Unusable.Invalid => fail BadPattern { line: line.clone() }
+        }
+        spec.patterns.push(pattern)
+    }
+    spec
+}
+
+pub fn PathSpec.matches(spec: PathSpec, path: [u8]) -> bool {
+    if spec.patterns.is_empty() { return false }
+    let start: u64 = if std.bytes.starts_with(path, b"/") {
+        1
+    } else if std.bytes.starts_with(path, b"./") {
+        2
+    } else {
+        0
+    }
+    let chars = code_points(path[start..])
+    let in_directory: Option<bool> = .None
+    let i = spec.patterns.len()
+    while i > 0 {
+        i -= 1
+        match spec.patterns[i].find(chars) {
+            .Some(false) => return spec.patterns[i].include
+            .Some(true) => in_directory = .Some(in_directory ?? spec.patterns[i].include)
+            .None => {}
+        }
+    }
+    in_directory ?? false
+}
+
+priv fn only(c: u32) -> Op { .Char(true, [CharRange { first: c, last: c }]) }
+
+priv fn all_except(c: u32) -> Op { .Char(false, [CharRange { first: c, last: c }]) }
+
+priv fn compile_path(text: [u8]) -> PathPattern fails { Unusable } {
+    let line = if std.bytes.ends_with(text, b"\\ ") { text } else { trim_end(text) }
+    if line.is_empty() || line[0] == '#' || std.bytes.eq(line, b"/") { fail Unusable.Skip }
+    let include = line[0] != '!'
+    if !include { line = line[1..] }
+
+    let segments: Vec<Vec<u8>> = [[]]
+    for b in line {
+        if b == '/' { segments.push([]) } else { segments[segments.len() - 1].push(b) }
+    }
+    let is_directory = segments[segments.len() - 1].is_empty()
+    let has_one = segments.len() == 1 || segments.len() == 2 && is_directory
+    if segments[0].is_empty() {
+        segments.drop_front(1)
+    } else if has_one && !is_any(segments[0]) {
+        segments.insert(0, b"**".to_vec()) ?? ()
+    }
+    if segments.is_empty() { fail Unusable.Invalid }
+    let last = segments.len() - 1
+    if segments[last].is_empty() { segments[last] = b"**".to_vec() }
+    segments.dedup_by { a, b => is_any(a) && is_any(b) }
+
+    // Patterns for any file, or for any file in a directory.
+    let count = segments.len()
+    let begins = is_any(segments[0])
+    let has_star = begins && count > 1 && std.bytes.eq(segments[1], b"*")
+    let ops: Vec<Op> = []
+    if begins && (count == 1 && !is_directory || count == 2 && has_star) {
+        push_anywhere(mut ops, '\n', false, false)
+    } else if begins && (count == 1 || count == 3 && has_star && is_any(segments[2])) {
+        push_anywhere(mut ops, '/', true, is_directory)
+    } else {
+        push_path(mut ops, segments, is_directory)?
+    }
+    PathPattern { ops, include }
+}
+
+priv fn is_any(segment: [u8]) -> bool { std.bytes.eq(segment, b"**") }
+
+/// Finds a character, or any other character, anywhere.
+priv fn push_anywhere(mut ops: Vec<Op>, c: u32, is_wanted: bool, in_directory: bool) {
+    ops.push(.Either(1, 3))
+    ops.push(if is_wanted { only(c) } else { all_except(c) })
+    ops.push(.Found(in_directory))
+    ops.push(.Char(false, []))
+    ops.push(.Either(0, 0))
+}
+
+/// As many characters except this one as possible, and then fewer.
+priv fn push_others(mut ops: Vec<Op>, c: u32, at_least_one: bool) {
+    if at_least_one { ops.push(all_except(c)) }
+    let start = ops.len()
+    ops.push(.Either(start + 1, start + 3))
+    ops.push(all_except(c))
+    ops.push(.Either(start, start))
+}
+
+priv fn push_path(mut ops: Vec<Op>, segments: [Vec<u8>], is_directory: bool)
+    fails { Unusable } {
+    let last = segments.len() - 1
+    let need_slash = false
+    let is_valid = true
+    for i in 0..segments.len() {
+        if is_any(segments[i]) {
+            if i == last {
+                ops.push(only('/'))
+                ops.push(.Found(is_directory))
+                break
+            }
+            // Some directories, or none.
+            let start = ops.len()
+            ops.push(.Either(0, 0))
+            if i > 0 { ops.push(only('/')) }
+            push_others(mut ops, '\n', true)
+            if i == 0 { ops.push(only('/')) }
+            ops[start] = .Either(start + 1, ops.len())
+            need_slash = i > 0
+            continue
+        }
+        if need_slash { ops.push(only('/')) }
+        if std.bytes.eq(segments[i], b"*") {
+            push_others(mut ops, '/', true)
+        } else if !push_segment(mut ops, segments[i])? {
+            is_valid = false
+        }
+        if i == last {
+            let start = ops.len()
+            ops.push(.Either(start + 1, start + 3))
+            ops.push(only('/'))
+            ops.push(.Found(true))
+            ops.push(.AtEnd)
+            ops.push(.Found(false))
+        }
+        need_slash = true
+    }
+    // An unusable part counts first, wherever it is.
+    if !is_valid { fail Unusable.Invalid }
+}
+
+/// Returns whether all ranges in it are in order.
+priv fn push_segment(mut ops: Vec<Op>, segment: [u8]) -> bool fails { Unusable } {
+    let text = code_points(segment)
+    let is_valid = true
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        at += 1
+        match c {
+            '\\' => {
+                if at == text.len() { fail Unusable.Invalid }
+                ops.push(only(text[at]))
+                at += 1
+            }
+            '*' => push_others(mut ops, '/', false)
+            '?' => ops.push(all_except('/'))
+            '[' => {
+                let negated = at < text.len() && (text[at] == '!' || text[at] == '^')
+                if negated { at += 1 }
+                // A `]` that comes first is an ordinary character.
+                let end = at + 1
+                while end < text.len() && text[end] != ']' { end += 1 }
+                if end >= text.len() { fail Unusable.Skip }
+                let ranges = char_ranges(text[at..end])
+                if ranges.any({ range => range.first > range.last }) { is_valid = false }
+                ops.push(.Char(!negated, ranges))
+                at = end + 1
+            }
+            _ => ops.push(only(c))
+        }
+    }
+    is_valid
+}
+
+/// The inside of a `[...]`.
+priv fn char_ranges(text: [u32]) -> Vec<CharRange> {
+    let ranges: Vec<CharRange> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let is_range = at + 2 < text.len() && text[at + 1] == '-'
+        let length: u64 = if is_range { 3 } else { 1 }
+        ranges.push(CharRange { first: text[at], last: text[at + length - 1] })
+        at += length
+    }
+    ranges
+}
+
+/// Whether the first match is in a directory. `None` if there is no match.
+priv fn PathPattern.find(p: PathPattern, path: [u32]) -> Option<bool> {
+    let width = path.len() + 1
+    let tried = Vec.filled(p.ops.len() * width, false)
+    let to_try: Vec<(u64, u64)> = [(0, 0)]
+    while to_try.try_pop() is .Some(place) {
+        let (op, at) = place
+        while !tried[op * width + at] {
+            tried[op * width + at] = true
+            match p.ops[op] {
+                .Char(is_wanted, ranges) => {
+                    if at == path.len() { break }
+                    let c = path[at]
+                    if ranges.any({ r => r.first <= c && c <= r.last }) != is_wanted { break }
+                    at += 1
+                    op += 1
+                }
+                .Either(first, second) => {
+                    to_try.push((second, at))
+                    op = first
+                }
+                .AtEnd => {
+                    let is_end = at == path.len() || at + 1 == path.len() && path[at] == '\n'
+                    if !is_end { break }
+                    op += 1
+                }
+                .Found(in_directory) => return .Some(in_directory)
+            }
+        }
+    }
+    .None
+}
+
+priv fn path_matches(patterns: str, path: str) -> bool {
+    let lines: Vec<Vec<u8>> = []
+    for line in patterns.split("|") { lines.push(std.bytes.of_str(line)) }
+    let spec = PathSpec.new(lines) ?? return false
+    spec.matches(path)
+}
+
+test "path patterns" {
+    let cases = [
+        ("*.yaml", "a.yaml x/a.yaml .yaml a.yaml/b", "a.yml yaml"),
+        ("/a", "a a/b /a ./a", "x/a ab"),
+        ("a/b", "a/b a/b/c", "x/a/b a"),
+        ("a/", "a/b x/a/b", "a x/a"),
+        ("a/**", "a/b a/b/c", "a x/a/b"),
+        ("**/a/b", "a/b x/y/a/b", "xa/b"),
+        ("a/**/b", "a/b a/x/b a/x/y/b", "ab a/xb"),
+        ("a/*", "a/b a/b/c", "a a/"),
+        ("*", "a a/b", ""),
+        ("*/", "a/b", "a"),
+        ("**/", "a/b", "a"),
+        ("a?c", "abc aéc", "ac a/c"),
+        ("[a-c]x|[!d]y|[]-]z", "ax bx ey ]z -z", "dx dy az"),
+        ("[^a]b", "bb ^b", "ab"),
+        (r"\*a|\!b|\#c", "*a !b #c", "xa b"),
+        ("a*b*c", "abc axbxc", "ab a/b/c"),
+        ("*.yaml|!b.yaml", "a.yaml", "b.yaml x/b.yaml"),
+        ("a/|!a/b", "a/c", "a/b"),
+        ("a/|!b/", "x/a/c", "a/b/c"),
+        ("a|!*.y", "a/b", "a/b.y"),
+        ("#a|/||[a", "", "#a a / [a"),
+        ("a  ", "a", ""),
+    ]
+    for (patterns, yes, no) in cases {
+        for path in yes.split(" ") {
+            assert path.is_empty() || path_matches(patterns, path)
+        }
+        for path in no.split(" ") {
+            assert path.is_empty() || !path_matches(patterns, path)
+        }
+    }
+    assert path_matches(r"a\ ", "a ")
+    assert path_matches("a", "a\n") && !path_matches("a", "a\n\n")
+}
+
+test "invalid path patterns" {
+    for line in ["!", "a\\", "[z-a]", "[a-\\]", "//[b-a]"] {
+        let bad = (try PathSpec.new([b"ok".to_vec(), std.bytes.of_str(line)])).err()
+        let .Some(error) = bad else { assert false; return }
+        assert std.bytes.eq(error.line, line)
+    }
+    assert (try PathSpec.new([b"[z-a]/[b".to_vec()])).is_ok()
+}
+
+test "path patterns with many stars" {
+    assert !path_matches(std.text.repeat("*a", 50), "${std.text.repeat("a", 200)}b")
+}

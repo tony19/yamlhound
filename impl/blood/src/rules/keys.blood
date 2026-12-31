@@ -1,0 +1,111 @@
+/// `key-duplicates` and `key-ordering`.
+namespace yamlhound
+
+@derive(Copy)
+priv enum Step { OpenMapping, OpenSequence, Close, Key, Nothing }
+
+/// What a token does to the stack of open collections.
+priv fn step(v: View) -> Step {
+    match v.token.kind {
+        .BlockMappingStart | .FlowMappingStart => .OpenMapping
+        .BlockSequenceStart | .FlowSequenceStart => .OpenSequence
+        .BlockEnd | .FlowMappingEnd | .FlowSequenceEnd => .Close
+        .Key => if v.next_kind() == .Scalar { .Key } else { .Nothing }
+        _ => .Nothing
+    }
+}
+
+@derive(Copy)
+pub struct KeyDuplicates { forbid_duplicated_merge_keys: bool }
+
+struct Collection {
+    is_mapping: bool
+    /// The keys so far.
+    keys: std.SecureMap<Vec<u8>, ()>
+}
+
+pub struct KeyDuplicatesState {
+    /// The open collections.
+    priv stack: Vec<Collection>
+    priv hash_key: std.crypto.SipKey
+}
+
+pub fn KeyDuplicatesState.new(hash_key: std.crypto.SipKey) -> KeyDuplicatesState {
+    KeyDuplicatesState { stack: [], hash_key }
+}
+
+pub fn KeyDuplicatesState.check(mut s: KeyDuplicatesState, o: KeyDuplicates, v: View,
+    mut report: Report) {
+    match step(v) {
+        .OpenMapping => s.open(true)
+        .OpenSequence => s.open(false)
+        .Close => { let _ = s.stack.try_pop() }
+        .Key => s.check_key(o, v, mut report)
+        .Nothing => {}
+    }
+}
+
+priv fn KeyDuplicatesState.open(mut s: KeyDuplicatesState, is_mapping: bool) {
+    let keys = std.SecureMap.with_key<Vec<u8>, ()>(s.hash_key)
+    s.stack.push(Collection { is_mapping, keys })
+}
+
+priv fn KeyDuplicatesState.check_key(mut s: KeyDuplicatesState, o: KeyDuplicates, v: View,
+    mut report: Report) {
+    let .Some(token) = v.next else { return }
+    if s.stack.is_empty() { return }
+    let last = s.stack.len() - 1
+    if !s.stack[last].is_mapping { return }
+    let scratch: Vec<u8> = []
+    let key = scalar_value(token, v.src, mut scratch)
+    if s.stack[last].keys.index_of_slice_opt(key).is_none() {
+        s.stack[last].keys.insert(key.to_vec(), ())
+    } else if o.forbid_duplicated_merge_keys || !std.bytes.eq(key, b"<<") {
+        report.add_at(token.start, with_value("duplication of key ", key, " in mapping"))
+    }
+}
+
+pub struct KeyOrdering { ignored_keys: Vec<Pattern> }
+
+enum Open {
+    Sequence
+    Mapping
+    /// A mapping, with the highest of its keys so far.
+    MappingFrom { highest: Vec<u8> }
+}
+
+pub struct KeyOrderingState { priv stack: Vec<Open> }
+
+pub fn KeyOrderingState.new() -> KeyOrderingState { KeyOrderingState { stack: [] } }
+
+pub fn KeyOrderingState.check(mut s: KeyOrderingState, o: KeyOrdering, v: View, mut report: Report)
+    fails { Crash } {
+    match step(v) {
+        .OpenMapping => s.stack.push(.Mapping)
+        .OpenSequence => s.stack.push(.Sequence)
+        .Close => { let _ = s.stack.try_pop() }
+        .Key => s.check_key(o, v, mut report)?
+        .Nothing => {}
+    }
+}
+
+priv fn KeyOrderingState.check_key(mut s: KeyOrderingState, o: KeyOrdering, v: View,
+    mut report: Report) fails { Crash } {
+    let .Some(token) = v.next else { return }
+    if s.stack.is_empty() { return }
+    let last = s.stack.len() - 1
+    if s.stack[last] is .Sequence { return }
+    let scratch: Vec<u8> = []
+    let key = scalar_value(token, v.src, mut scratch)
+    if o.ignored_keys.any({ pattern => pattern.is_match(key) }) { return }
+    if s.stack[last] is .MappingFrom { highest } {
+        // Python's strcoll() doesn't take NUL characters.
+        let is_bad = std.bytes.count_byte(key, 0) > 0 || std.bytes.count_byte(highest, 0) > 0
+        if is_bad { fail Crash {} }
+        if std.bytes.cmp(key, highest) == .Less {
+            report.add_at(token.start, with_value("wrong ordering of key ", key, " in mapping"))
+            return
+        }
+    }
+    s.stack[last] = .MappingFrom { highest: key.to_vec() }
+}

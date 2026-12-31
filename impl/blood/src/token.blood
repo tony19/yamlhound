@@ -1,0 +1,168 @@
+/// Tokens: small, and without text of their own. They point into the source.
+namespace yamlhound
+
+/// A place in the source. Lines and columns count from 0, columns in code points without byte
+/// order marks.
+@derive(Copy, Eq)
+pub struct Mark {
+    pos: u32 = 0
+    line: u32 = 0
+    col: u32 = 0
+}
+
+pub fn Mark.at(m: Mark) -> u64 { m.pos.to_u64() }
+
+@derive(Copy, Eq)
+pub enum Kind {
+    StreamStart
+    StreamEnd
+    Directive
+    DocumentStart
+    DocumentEnd
+    BlockSequenceStart
+    BlockMappingStart
+    BlockEnd
+    FlowSequenceStart
+    FlowMappingStart
+    FlowSequenceEnd
+    FlowMappingEnd
+    Key
+    Value
+    BlockEntry
+    FlowEntry
+    Alias
+    Anchor
+    Tag
+    Scalar
+    /// Marks where a key may start in the scanner. It is never handed out.
+    MaybeKey
+}
+
+/// PyYAML's name for it, as in its messages.
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .StreamStart => "<stream start>"
+        .StreamEnd => "<stream end>"
+        .Directive => "<directive>"
+        .DocumentStart => "<document start>"
+        .DocumentEnd => "<document end>"
+        .BlockSequenceStart => "<block sequence start>"
+        .BlockMappingStart => "<block mapping start>"
+        .BlockEnd => "<block end>"
+        .FlowSequenceStart => "["
+        .FlowMappingStart => "{"
+        .FlowSequenceEnd => "]"
+        .FlowMappingEnd => "}"
+        .Key => "?"
+        .Value => ":"
+        .BlockEntry => "-"
+        .FlowEntry => ","
+        .Alias => "<alias>"
+        .Anchor => "<anchor>"
+        .Tag => "<tag>"
+        .Scalar => "<scalar>"
+        .MaybeKey => ""
+    }
+}
+
+/// How a scalar is written, or which directive it is.
+@derive(Copy, Eq)
+pub enum Style {
+    /// A plain scalar, or a token that isn't a scalar.
+    Plain
+    Single
+    Double
+    Literal
+    Folded
+    YamlDirective
+    TagDirective
+}
+
+pub fn Style.is_quoted(s: Style) -> bool { s is .Single | .Double }
+
+pub fn Style.is_block(s: Style) -> bool { s is .Literal | .Folded }
+
+@derive(Copy)
+pub struct Token {
+    kind: Kind
+    style: Style = .Plain
+    /// The value is exactly the source text (inside the quotes).
+    verbatim: bool = false
+    /// The value has no characters.
+    empty: bool = false
+    /// A block scalar that starts in column 0 (F13).
+    unindented: bool = false
+    start: Mark
+    end: Mark
+    /// Block scalars: the column where the content starts.
+    indent: u32 = 0
+}
+
+pub fn Token.is_plain_scalar(t: Token) -> bool { t.kind is .Scalar && t.style is .Plain }
+
+pub fn Token.is_block_scalar(t: Token) -> bool { t.kind is .Scalar && t.style.is_block() }
+
+/// The name of an anchor or alias.
+pub fn Token.name(t: Token, src: [u8]) -> [u8] from { src } { src[t.start.at() + 1..t.end.at()] }
+
+/// The length of the handle of a tag, or 0 for `!<...>` and for `!` alone.
+priv fn handle_length(tag: [u8]) -> u64 {
+    if tag.len() == 1 || tag[1] == '<' { return 0 }
+    let end = std.bytes.find_byte(tag, 1, tag.len(), '!')
+    if end == tag.len() { 1 } else { end + 1 }
+}
+
+/// The handle of a tag, or nothing for `!<...>` and for `!` alone.
+pub fn Token.tag_handle(t: Token, src: [u8]) -> [u8] from { src } {
+    let tag = src[t.start.at()..t.end.at()]
+    tag[..handle_length(tag)]
+}
+
+/// The part of a tag after the handle, still with its `%` escapes.
+pub fn Token.tag_suffix(t: Token, src: [u8]) -> [u8] from { src } {
+    let tag = src[t.start.at()..t.end.at()]
+    let handle = handle_length(tag)
+    if handle > 0 {
+        tag[handle..]
+    } else if tag.len() == 1 {
+        tag
+    } else {
+        tag[2..tag.len() - 1]
+    }
+}
+
+/// The major and minor number of a `%YAML` directive, without leading zeros.
+pub fn yaml_version(t: Token, src: [u8]) -> ([u8], [u8]) from { src } {
+    let args = directive_args(t, src, 5)
+    let dot = std.bytes.find_byte(args, 0, args.len(), '.')
+    let minor = if dot < args.len() { args[dot + 1..] } else { args[dot..] }
+    (without_zeros(args[..dot]), without_zeros(minor))
+}
+
+/// The handle and the prefix of a `%TAG` directive. The prefix still has its `%` escapes.
+pub fn tag_definition(t: Token, src: [u8]) -> ([u8], [u8]) from { src } {
+    let args = directive_args(t, src, 4)
+    let end = 0
+    while end < args.len() && !is_tab_or_space(args[end]) { end += 1 }
+    (args[..end], without_blanks(args[end..]))
+}
+
+priv fn directive_args(t: Token, src: [u8], name: u64) -> [u8] from { src } {
+    without_blanks(src[t.start.at() + name..t.end.at()])
+}
+
+priv fn without_blanks(text: [u8]) -> [u8] from { text } {
+    let at = 0
+    while at < text.len() && is_tab_or_space(text[at]) { at += 1 }
+    text[at..]
+}
+
+priv fn without_zeros(text: [u8]) -> [u8] from { text } {
+    let at = 0
+    while at < text.len() && text[at] == '0' { at += 1 }
+    text[at..]
+}
+
+test "tokens are small" {
+    assert std.mem.size_of<Token>() <= 36
+}

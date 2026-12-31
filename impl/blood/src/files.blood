@@ -1,0 +1,140 @@
+/// Files and folders, with Python's error messages. Paths are bytes as the system has them.
+namespace yamlhound
+
+/// Token positions are 32-bit numbers, and UTF-16 can become half as long again in UTF-8. Leaves room
+/// for a few bytes that rules put around a value to scan it again.
+priv const MAX_HALF_SIZE: u64 = (0xffff_ffff - 16) / 3
+
+/// How much to read at once, at least.
+priv const CHUNK: u64 = 0x10000
+
+/// A message for stderr.
+pub struct FatalError { message: Vec<u8> }
+
+/// `[Errno 2] No such file or directory: 'path'`
+pub fn os_error(error: std.os.Errno, path: Option<[u8]>) -> FatalError {
+    let message = std.bytes.of_str("[Errno ${error.code}] ${error.message()}")
+    if path is .Some(own) {
+        message.push_str(": ")
+        message.push_bytes(repr(from_os(own)))
+    }
+    FatalError { message }
+}
+
+pub fn read_file(path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { FatalError } {
+    try {
+        let fd = std.os.open_bytes(path, std.os.O_RDONLY, 0)?
+        defer std.os.close(move fd) ?? ()
+        // The size, and room to notice the end, so that most files need only one buffer.
+        let size = std.sys.stat_size(fd.fstat()?)
+        let data = Vec.with_capacity<u8>(std.num.clamp(size, 0, 1 << 32).to_u64() + 1)
+        while data.read_from_fd(fd, if data.is_empty() { 1 } else { CHUNK })? > 0 {
+            if data.len() / 2 > MAX_HALF_SIZE { fail std.os.Errno { code: std.os.EFBIG } }
+        }
+        data
+    } catch {
+        e => fail os_error(e, .Some(path))
+    }
+}
+
+/// For files that are ignored, but still have to exist.
+pub fn check_readable(path: [u8]) needs { std.os.Libc } fails { FatalError } {
+    let fd = std.os.open_bytes(path, std.os.O_RDONLY, 0) catch { e => fail os_error(e, .Some(path)) }
+    std.os.close(move fd) ?? ()
+}
+
+pub fn read_stdin() -> Vec<u8> needs { std.os.Libc } fails { FatalError } {
+    let data: Vec<u8> = []
+    let buffer = Vec.filled(CHUNK, 0u8)
+    while true {
+        let count = std.os.Libc.read(0, mut buffer) catch {
+            e => {
+                if e.code == std.os.EINTR { continue }
+                fail os_error(e, .None)
+            }
+        }
+        if count == 0 { break }
+        data.push_bytes(buffer[..count.to_u64()])
+        if data.len() / 2 > MAX_HALF_SIZE {
+            fail os_error(std.os.Errno { code: std.os.EFBIG }, .None)
+        }
+    }
+    data
+}
+
+/// Writes everything, with one system call if the system can.
+pub fn write_all(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let count = std.os.Libc.write(fd, bytes[at..]) catch {
+            e => {
+                if e.code == std.os.EINTR { continue }
+                fail e
+            }
+        }
+        at += count.to_u64()
+    }
+}
+
+priv const FILE_TYPE: u16 = 0o170000
+priv const FOLDER: u16 = 0o040000
+priv const REGULAR: u16 = 0o100000
+
+/// Follows links. 0 if there is nothing.
+priv fn file_type(path: [u8]) -> u16 needs { std.os.Libc } {
+    let stat = std.os.stat_bytes(path) ?? return 0
+    std.sys.stat_mode(stat) & FILE_TYPE
+}
+
+pub fn is_folder(path: [u8]) -> bool needs { std.os.Libc } { file_type(path) == FOLDER }
+
+pub fn is_file(path: [u8]) -> bool needs { std.os.Libc } { file_type(path) == REGULAR }
+
+pub fn join_path(folder: [u8], name: [u8]) -> Vec<u8> {
+    if std.bytes.starts_with(name, b"/") { return name.to_vec() }
+    let path = Vec.with_capacity<u8>(folder.len() + 1 + name.len())
+    path.push_bytes(folder)
+    if !folder.is_empty() && !std.bytes.ends_with(folder, b"/") { path.push('/') }
+    path.push_bytes(name)
+    path
+}
+
+/// Calls `found` for all files in a folder, in the order of Python's `os.walk`: first the files of a
+/// folder, then its subfolders, each in the order in which the system lists them. Links to folders
+/// aren't followed. Folders that can't be read are skipped.
+pub fn walk(root: [u8], found: [u8] -> ()) needs { std.os.Libc } {
+    let folders: Vec<Vec<u8>> = [root.to_vec()]
+    while folders.try_pop() is .Some(folder) {
+        let subfolders: Vec<Vec<u8>> = []
+        let files: Vec<Vec<u8>> = []
+        list_folder(folder, mut files, mut subfolders) ?? continue
+        for file in files { found(file) }
+        subfolders.reverse()
+        for subfolder in move subfolders { folders.push(subfolder) }
+    }
+}
+
+priv const ENTRY_UNKNOWN: u8 = 0
+priv const ENTRY_FOLDER: u8 = 4
+priv const ENTRY_LINK: u8 = 10
+
+priv fn list_folder(folder: [u8], mut files: Vec<Vec<u8>>, mut subfolders: Vec<Vec<u8>>)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_bytes(folder)?
+    defer std.os.close(std.os.from_raw(std.os.DirFd.into_raw(move dir))) ?? ()
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.zeroed(CHUNK)
+    while std.os.DirCursor.next(mut cursor, dir, mut buffer, CHUNK)? is .Some(entry) {
+        let path = join_path(folder, buffer.view_range(entry.name_off, entry.name_off + entry.name_len))
+        let kind = entry.dtype
+        if kind == ENTRY_UNKNOWN {
+            let mode = std.sys.stat_mode(std.os.lstat_bytes(path)?) & FILE_TYPE
+            kind = if mode == FOLDER { ENTRY_FOLDER } else if mode == 0o120000 { ENTRY_LINK } else { 8 }
+        }
+        if kind == ENTRY_FOLDER {
+            subfolders.push(path)
+        } else if kind != ENTRY_LINK || !is_folder(path) {
+            files.push(path)
+        }
+    }
+}

@@ -1,0 +1,219 @@
+/// The options of every rule: names, types and defaults, as in yamllint's `CONF` and `DEFAULT`.
+namespace yamlhound
+
+/// One of the things that a Python type tuple or list has.
+enum Choice {
+    BoolType
+    IntType
+    StrType
+    True
+    False
+    Text(str)
+}
+
+enum OptionType {
+    Bool
+    Int
+    OneOf(Vec<Choice>)
+    ListOf(Vec<Choice>)
+    /// A list of values that `truthy` knows.
+    Truthy
+}
+
+pub struct OptionSpec {
+    name: str
+    of: OptionType
+    default: DefaultValue
+}
+
+pub enum DefaultValue {
+    Bool(bool)
+    Int(i64)
+    Text(str)
+    List(Vec<str>)
+}
+
+priv fn flag(name: str, default: bool) -> OptionSpec {
+    OptionSpec { name: name.clone(), of: .Bool, default: .Bool(default) }
+}
+
+priv fn number(name: str, default: i64) -> OptionSpec {
+    OptionSpec { name: name.clone(), of: .Int, default: .Int(default) }
+}
+
+priv fn strings(name: str) -> OptionSpec {
+    OptionSpec { name: name.clone(), of: .ListOf([.StrType]), default: .List([]) }
+}
+
+/// One of these texts or types.
+priv fn choice(name: str, move choices: Vec<Choice>, move default: DefaultValue) -> OptionSpec {
+    OptionSpec { name: name.clone(), of: .OneOf(choices), default }
+}
+
+pub fn RuleId.option_specs(rule: RuleId) -> Vec<OptionSpec> {
+    match rule {
+        .Anchors => [
+            flag("forbid-undeclared-aliases", true),
+            flag("forbid-duplicated-anchors", false),
+            flag("forbid-unused-anchors", false),
+        ]
+        .Braces | .Brackets => [
+            choice("forbid", [.BoolType, .Text("non-empty")], .Bool(false)),
+            number("min-spaces-inside", 0),
+            number("max-spaces-inside", 0),
+            number("min-spaces-inside-empty", -1),
+            number("max-spaces-inside-empty", -1),
+        ]
+        .Colons => [number("max-spaces-before", 0), number("max-spaces-after", 1)]
+        .Commas => [
+            number("max-spaces-before", 0),
+            number("min-spaces-after", 1),
+            number("max-spaces-after", 1),
+        ]
+        .Comments => [
+            flag("require-starting-space", true),
+            flag("ignore-shebangs", true),
+            number("min-spaces-from-content", 2),
+        ]
+        .DocumentEnd | .DocumentStart => [flag("present", true)]
+        .EmptyLines => [number("max", 2), number("max-start", 0), number("max-end", 0)]
+        .EmptyValues => [
+            flag("forbid-in-block-mappings", true),
+            flag("forbid-in-flow-mappings", true),
+            flag("forbid-in-block-sequences", true),
+        ]
+        .FloatValues => [
+            flag("require-numeral-before-decimal", false),
+            flag("forbid-scientific-notation", false),
+            flag("forbid-nan", false),
+            flag("forbid-inf", false),
+        ]
+        .Hyphens => [number("max-spaces-after", 1)]
+        .Indentation => [
+            choice("spaces", [.IntType, .Text("consistent")], .Text("consistent")),
+            choice("indent-sequences", [.BoolType, .Text("whatever"), .Text("consistent")],
+                .Bool(true)),
+            flag("check-multi-line-strings", false),
+        ]
+        .KeyDuplicates => [flag("forbid-duplicated-merge-keys", false)]
+        .KeyOrdering => [strings("ignored-keys")]
+        .LineLength => [
+            number("max", 80),
+            flag("allow-non-breakable-words", true),
+            flag("allow-non-breakable-inline-mappings", false),
+        ]
+        .NewLines => [
+            choice("type", [.Text("unix"), .Text("dos"), .Text("platform")], .Text("unix")),
+        ]
+        .OctalValues => [flag("forbid-implicit-octal", true), flag("forbid-explicit-octal", true)]
+        .QuotedStrings => [
+            choice("quote-type",
+                [.Text("any"), .Text("single"), .Text("double"), .Text("consistent")], .Text("any")),
+            choice("required", [.True, .False, .Text("only-when-needed")], .Bool(true)),
+            strings("extra-required"),
+            strings("extra-allowed"),
+            flag("allow-quoted-quotes", false),
+            flag("check-keys", false),
+        ]
+        .Truthy => [
+            OptionSpec {
+                name: "allowed-values"
+                of: .Truthy
+                default: .List(["true", "false"])
+            },
+            flag("check-keys", true),
+        ]
+        .CommentsIndentation | .NewLineAtEndOfFile | .TrailingSpaces => []
+    }
+}
+
+/// Compares as Python does, where `1 == True`.
+priv fn Choice.accepts(choice: Choice, value: Data) -> bool {
+    match choice {
+        .BoolType => value is .Bool(_)
+        .IntType => value is .Int(_)
+        .StrType => value is .Str(_)
+        .Text(text) => match value {
+            .Str(own) => std.bytes.eq(own, text)
+            _ => false
+        }
+        .True => is_number(value, 1)
+        .False => is_number(value, 0)
+    }
+}
+
+priv fn is_number(value: Data, n: i64) -> bool {
+    match value {
+        .Bool(b) => b == (n == 1)
+        .Int(own) => own == Wide.of(n)
+        .Float(x) => x == n.to_f64()
+        _ => false
+    }
+}
+
+priv fn Choice.repr(choice: Choice) -> str {
+    match choice {
+        .BoolType => "<class 'bool'>"
+        .IntType => "<class 'int'>"
+        .StrType => "<class 'str'>"
+        .True => "True"
+        .False => "False"
+        .Text(text) => "'${text}'"
+    }
+}
+
+priv fn reprs(choices: [Choice]) -> str {
+    let all: Vec<str> = []
+    for choice in choices { all.push(choice.repr()) }
+    std.text.join(all, ", ")
+}
+
+/// Checks one option. Returns what is wrong with it.
+pub fn wrong_option(rule: RuleId, option: [u8], value: Data, values: Values) -> Option<Vec<u8>> {
+    let specs = rule.option_specs()
+    let i: u64 = 0
+    while i < specs.len() && !std.bytes.eq(specs[i].name, option) { i += 1 }
+    if i == specs.len() {
+        return .Some(with_value("unknown option ", option, " for rule \"${rule.name()}\""))
+    }
+    let expected: str = match specs[i].of {
+        .Bool => {
+            if value is .Bool(_) { return .None }
+            "be bool"
+        }
+        .Int => {
+            if value is .Int(_) | .Bool(_) { return .None }
+            "be int"
+        }
+        .OneOf(choices) => {
+            if choices.any({ c => c.accepts(value) }) { return .None }
+            "be in (${reprs(choices)})"
+        }
+        .ListOf(choices) => {
+            if is_list_of(choices, value, values) { return .None }
+            "only contain values in [${reprs(choices)}]"
+        }
+        .Truthy => {
+            let choices = truthy_choices()
+            if is_list_of(choices, value, values) { return .None }
+            "only contain values in [${reprs(choices)}]"
+        }
+    }
+    .Some(with_value("option ", option, " of \"${rule.name()}\" should ${expected}"))
+}
+
+priv fn is_list_of(choices: [Choice], value: Data, values: Values) -> bool {
+    match value {
+        .List(items) => items.all { item => choices.any({ c => c.accepts(values.all[item]) }) }
+        _ => false
+    }
+}
+
+/// In yamllint's order.
+priv fn truthy_choices() -> Vec<Choice> {
+    let choices: Vec<Choice> = []
+    for part in [TRUTHY[..6], TRUTHY[12..], TRUTHY[6..12]] {
+        for word in part { choices.push(.Text(word.clone())) }
+    }
+    choices
+}

@@ -102,3 +102,14 @@ jobs:
       - run: cargo build --locked --release
         working-directory: impl/rust
       - run: .cache/ref/bin/python tests/check.py impl/rust/target/release/yamlhound --fuzz 1:4000
+      - if: ${{ !cancelled() }}
+        run: |
+          curl --proto '=https' -sSfL -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - if: ${{ !cancelled() }}
+        run: blood build --opt 3 --lto full -o yamlhound
+        working-directory: impl/blood
+      - if: ${{ !cancelled() }}
+        run: .cache/ref/bin/python tests/check.py impl/blood/yamlhound --fuzz 1:4000

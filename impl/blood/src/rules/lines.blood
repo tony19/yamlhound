@@ -1,0 +1,137 @@
+/// Rules that look at lines: `empty-lines`, `line-length`, `new-line-at-end-of-file`, `new-lines`
+/// and `trailing-spaces`.
+namespace yamlhound
+
+pub struct EmptyLines {
+    max: Int
+    max_start: Int
+    max_end: Int
+}
+
+pub fn EmptyLines.check(o: EmptyLines, line: Line, mut report: Report) {
+    let rest = line.rest()
+    if line.start != line.end || rest.is_empty() { return }
+    // Only the last blank line of a series counts.
+    if std.bytes.starts_with(rest, b"\n\n") || std.bytes.starts_with(rest, b"\r\n\r\n") { return }
+
+    let bytes = line.src.bytes
+    let before = line.start
+    let count: i64 = 0
+    while before >= 2 && bytes[before - 1] == '\n' && bytes[before - 2] == '\r' {
+        before -= 2
+        count += 1
+    }
+    while before >= 1 && bytes[before - 1] == '\n' {
+        before -= 1
+        count += 1
+    }
+    let max = o.max
+    if before == 0 {
+        count += 1
+        max = o.max_start
+    }
+    if std.bytes.eq(rest, b"\n") || std.bytes.eq(rest, b"\r\n") {
+        if line.end == 0 { return }
+        max = o.max_end
+    }
+    if Wide.of(count) > max.value {
+        report.add(line.number, 1, "too many blank lines (${count} > ${max.to_text()})")
+    }
+}
+
+@derive(Copy)
+pub struct LineLength {
+    max: Int
+    allow_non_breakable_words: bool
+    allow_non_breakable_inline_mappings: bool
+}
+
+pub fn LineLength.check(o: LineLength, line: Line, mut report: Report) fails { Crash } {
+    let content = line.content()
+    if Wide.of(content.len().to_i64()) <= o.max.value { return }
+    let length = char_count(content).to_i64()
+    if Wide.of(length) <= o.max.value { return }
+    if o.allow_non_breakable_words || o.allow_non_breakable_inline_mappings {
+        if o.is_allowed(line)? { return }
+    }
+    let text = "line too long (${length} > ${o.max.to_text()} characters)"
+    report.add_wide(line.number, o.max.value.add(Wide.of(1)), text)
+}
+
+priv fn LineLength.is_allowed(o: LineLength, line: Line) -> bool fails { Crash } {
+    let src = line.src
+    let start = line.start
+    while start < line.end && src.byte(start) == ' ' { start += 1 }
+    if start == line.end { return false }
+    if src.byte(start) == '#' {
+        while start < line.end && src.byte(start) == '#' { start += 1 }
+        if start == src.text().len() { fail Crash {} }
+        start += char_at(src.bytes, start).len
+    } else if src.byte(start) == '-' {
+        start += 1 + char_at(src.bytes, start + 1).len
+    }
+    if start >= line.end || std.bytes.count_byte(src.bytes[start..line.end], ' ') == 0 {
+        return true
+    }
+    o.allow_non_breakable_inline_mappings && has_unbreakable_value(line)
+}
+
+/// Whether the line is a mapping whose value has no spaces.
+priv fn has_unbreakable_value(line: Line) -> bool {
+    let content = line.content()
+    let bytes = content.to_vec()
+    bytes.push(0)
+    let scanner = Scanner.new(Source.new(bytes, line.src.compat))
+    let in_mapping = false
+    let after_colon = false
+    let index: u64 = 0
+    while true {
+        let found = scanner.token(index) ?? return false
+        let .Some(token) = found else { return false }
+        if after_colon && token.kind == .Scalar {
+            let value = char_offset(content, token.start.col.to_u64())
+            return std.bytes.count_byte(content[value..], ' ') == 0
+        }
+        // The token after a colon isn't looked at again.
+        after_colon = in_mapping && !after_colon && token.kind == .Value
+        if token.kind == .BlockMappingStart { in_mapping = true }
+        index += 1
+    }
+    false
+}
+
+/// The column after the first `length` bytes of the line.
+priv fn column_after(line: Line, length: u64) -> u32 {
+    char_count(line.content()[..length]).to_u32() + 1
+}
+
+pub fn check_new_line_at_end(line: Line, mut report: Report) {
+    if line.end < line.src.text().len() || line.end == line.start { return }
+    let column = column_after(line, line.end - line.start)
+    report.add(line.number, column, "no new line character at the end of file")
+}
+
+@derive(Copy)
+pub struct NewLines { dos: bool }
+
+pub fn NewLines.check(o: NewLines, line: Line, mut report: Report) {
+    if line.start != 0 || line.rest().is_empty() { return }
+    let is_dos = line.src.byte(line.end) == '\r'
+    if is_dos == o.dos { return }
+    let text = if o.dos {
+        "wrong new line character: expected \\r\\n"
+    } else {
+        "wrong new line character: expected \\n"
+    }
+    report.add(1, column_after(line, line.end), text)
+}
+
+pub fn check_trailing_spaces(line: Line, mut report: Report) {
+    let content = line.content()
+    let end = content.len()
+    while end > 0 && (content[end - 1] == ' ' || content[end - 1] >= '\t' && content[end - 1] <= '\r') {
+        end -= 1
+    }
+    if end == content.len() || !is_tab_or_space(content[end]) { return }
+    report.add(line.number, column_after(line, end), "trailing spaces")
+}

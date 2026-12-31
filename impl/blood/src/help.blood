@@ -1,0 +1,39 @@
+namespace yamlhound
+
+pub const USAGE: str = """
+    usage: yamlhound [-h] [-c CONFIG_FILE | -d CONFIG_DATA] [--list-files]
+                     [-f {parsable,standard,colored,github,auto}] [-s]
+                     [--no-warnings] [-v] [--compat] [--no-compat] [-j N]
+                     (- | FILE_OR_DIR ...)
+
+    """
+
+/// What comes after the usage.
+pub const HELP: str = """
+
+    A linter for YAML files. yamlhound does not only check for syntax validity,
+    but for weirdnesses like key repetition and cosmetic problems such as lines
+    length, trailing spaces, indentation, etc.
+
+    positional arguments:
+      FILE_OR_DIR           files to check
+
+    options:
+      -h, --help            show this help message and exit
+      -                     read from standard input
+      -c, --config-file CONFIG_FILE
+                            path to a custom configuration
+      -d, --config-data CONFIG_DATA
+                            custom configuration (as YAML source)
+      --list-files          list files to lint and exit
+      -f, --format {parsable,standard,colored,github,auto}
+                            format for parsing output
+      -s, --strict          return non-zero exit code on warnings as well as
+                            errors
+      --no-warnings         output only error level problems
+      -v, --version         show program's version number and exit
+      --compat              keep PyYAML's scanning quirks
+      --no-compat           fix them, whatever the config says
+      -j N                  number of files to lint at once
+
+    """

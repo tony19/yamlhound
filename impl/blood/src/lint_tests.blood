@@ -1,0 +1,146 @@
+namespace yamlhound
+
+priv fn hash_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+}
+
+/// The problems as `line:column text`, with `|` between them.
+priv fn problems(config: str, text: [u8]) -> str needs { std.os.Libc } {
+    let loaded = Config.load(.Text(std.bytes.of_str(config)), .None, hash_key()) catch {
+        error => return error.message.into_str_lossy()
+    }
+    let found: Vec<str> = []
+    for problem in lint(text.to_vec(), .None, loaded, b"") {
+        let message = problem.text.clone().into_str_lossy()
+        found.push("${problem.line}:${problem.column.to_text()} ${message}")
+    }
+    std.text.join(found, "|")
+}
+
+priv const TWO_RULES: str = "rules: {colons: enable, trailing-spaces: enable}"
+
+test "comments that turn rules off" {
+    provide { std.os.Libc } {
+        for (text, lines) in [
+            ("a:  1\nb:  2\n", "1 2"),
+            ("a:  1 # yamllint disable-line\nb:  2\n", "2"),
+            ("# yamllint disable-line rule:colons\na:  1\nb:  2\n", "3"),
+            ("# yamllint disable rule:commas\na:  1\n", "2"),
+            ("a:  1\n# yamllint disable\nb:  2\n# yamllint enable\nc:  3\n", "1 5"),
+            ("# yamllint disable-lines\na:  1\n", "2"),
+            ("# yamllint disable rule:\na:  1\n", "2"),
+            ("# yamllint disable-file\na:  1\n", ""),
+            ("#yamllint disable-file \r\na:  1\n", ""),
+        ] {
+            let expected: Vec<str> = []
+            if lines != "" {
+                for line in lines.split(" ") { expected.push("${line}:4 too many spaces after colon") }
+            }
+            std.test.assert_eq_str(text, problems(TWO_RULES, text), std.text.join(expected, "|"))
+        }
+    }
+}
+
+test "a syntax error replaces a problem" {
+    provide { std.os.Libc } {
+        let error = "2:5 syntax error: mapping values are not allowed here (syntax)"
+        assert problems(TWO_RULES, b"a:  1\nb: c: \n")
+            == "1:4 too many spaces after colon|${error}"
+    }
+}
+
+priv fn indentation_problems(options: str, text: [u8]) -> str needs { std.os.Libc } {
+    problems("rules: {indentation: ${options}}", text)
+}
+
+test "indentation" {
+    provide { std.os.Libc } {
+        assert indentation_problems("{}", b"a:\n  - b\nc:\n  d: 1\n") == ""
+        assert indentation_problems("{}", b"a:\n  b: 1\nc:\n   d: 1\n")
+            == "4:4 wrong indentation: expected 2 but found 3"
+        assert indentation_problems("{indent-sequences: false}", b"a:\n  - b\n")
+            == "2:3 wrong indentation: expected 0 but found 2"
+        let strings = "{spaces: 2, check-multi-line-strings: true}"
+        assert indentation_problems(strings, b"a: >\n    b\n")
+            == "2:5 wrong indentation: expected 2 but found 4"
+        // The tag is skipped, so the second `b` ends the first one.
+        assert indentation_problems("enable", b"a: !t\n- !t\nb: !t\nb: 1\n")
+            == "2:1 wrong indentation: expected at least 1|3:1 wrong indentation: expected 2 but found 0|4:1 wrong indentation: expected at least 1"
+        assert indentation_problems("{spaces: 2}", b"[\n  a, {\n    b: c\n  }\n]\n") == ""
+    }
+}
+
+test "rules keep their state after a crash" {
+    provide { std.os.Libc } {
+        // `d` still counts as the first token of its line. `c` too, but the first problem after a
+        // syntax error isn't shown.
+        let error = "1:1 syntax error: expected the node content, but found ']' (syntax)"
+        assert indentation_problems("enable", b"] c\n] d\n")
+            == "${error}|2:3 wrong indentation: expected 0 but found 2"
+        assert problems("rules: {key-ordering: enable}", b"b: 1\n\"\\0\": 1\na: 1\nc: 1\n")
+            == "3:1 wrong ordering of key \"a\" in mapping"
+    }
+}
+
+test "falls back to compat" {
+    provide { std.os.Libc } {
+        assert problems(TWO_RULES, "a: 1\u{85}b:  2\n\n") == "2:4 too many spaces after colon"
+    }
+}
+
+test "text that can't be linted" {
+    provide { std.os.Libc } {
+        let forbidden = "special characters are not allowed (syntax)"
+        assert problems(TWO_RULES, "a: 1\r\u{feff}b: \u{7}")
+            == "2:4 syntax error: unacceptable character #x0007: ${forbidden}"
+        assert problems(TWO_RULES, b"a:  1\nb: \x7f\n")
+            == "2:4 syntax error: unacceptable character #x007f: ${forbidden}"
+        assert problems(TWO_RULES, b"a:  1\nb: '\x7f'\n") == "1:4 too many spaces after colon"
+        assert problems(TWO_RULES, b"a\n\xff")
+            == "2:1 syntax error: file is not valid UTF-8 (syntax)"
+    }
+}
+
+priv fn repeat(text: str, count: u64) -> str { std.text.repeat(text, count) }
+
+/// A limit that a slow computer keeps, but quadratic time doesn't.
+priv fn check_time(config: str, text: str) needs { std.os.Libc, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let _ = problems(config, text)
+    assert std.sys.Clock.now() - start < 20_000_000_000
+}
+
+test "repetitive input" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let n: u64 = 50_000
+        let anchors: str = ""
+        let tags: str = ""
+        for i in 0..n {
+            anchors.push("- &a${i} x\n")
+            tags.push("%TAG !a${i}! t:x\n")
+        }
+        let nested = "${repeat("{", n)}a${repeat("}: b", n - 1)}}"
+        let quoted = "extends: default\nrules: {quoted-strings: {required: only-when-needed}"
+        let anchor_rule = "anchors: {forbid-unused-anchors: true}, key-ordering: enable"
+        let line_rule = "line-length: {allow-non-breakable-inline-mappings: true}"
+        let config = "${quoted}, ${anchor_rule}, ${line_rule}}"
+        for text in [
+            nested.clone(),
+            "- '${nested}'",
+            "- a: ${nested} c",
+            repeat("{", n),
+            repeat("[", n),
+            repeat("a: 1 # c\r", n),
+            repeat("a: 1 # yamllint disable-line\r", n),
+            "[${repeat("a, ", n)}a]\n${repeat("# c\n", n)}",
+            "${anchors}${repeat("---\na\n", n)}",
+            "${tags}${repeat("---\n", n)}",
+            "a\n${repeat("\u{feff}\n", n)}b",
+            "${repeat("\n", n)}\r\n${repeat("\n", n)}",
+            repeat("]\u{feff}", n),
+        ] {
+            check_time(config, text)
+            check_time("${config}\ncompat: true", text)
+        }
+    }
+}

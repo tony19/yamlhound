@@ -1,0 +1,168 @@
+/// The nodes of a config file: PyYAML's composer.
+namespace yamlhound
+
+/// A key and its value in a mapping.
+@derive(Copy)
+pub struct Pair {
+    key: u64
+    value: u64
+}
+
+pub enum Content {
+    Scalar(Vec<u8>)
+    Sequence(Vec<u64>)
+    Mapping(Vec<Pair>)
+}
+
+/// How many mappings are merged into each other.
+@derive(Copy, Eq)
+pub enum MergeDepth {
+    Unknown
+    /// Being worked out.
+    Open
+    Known(u64)
+}
+
+pub struct ConfigNode {
+    tag: NodeTag
+    content: Content
+    start: Mark
+    is_flattened: bool = false
+    merge_depth: MergeDepth = .Unknown
+    /// The value made from it.
+    value: Option<u64> = .None
+}
+
+/// The name for messages.
+pub fn ConfigNode.kind(node: ConfigNode) -> view str from {} {
+    match node.content {
+        .Scalar(_) => "scalar"
+        .Sequence(_) => "sequence"
+        .Mapping(_) => "mapping"
+    }
+}
+
+pub enum NodeTag {
+    Implicit(Implicit)
+    Binary
+    Pairs
+    Set
+    Seq
+    Map
+    Unknown(Vec<u8>)
+}
+
+pub fn NodeTag.is_implicit(tag: NodeTag, kind: Implicit) -> bool {
+    match tag {
+        .Implicit(own) => own == kind
+        _ => false
+    }
+}
+
+priv fn NodeTag.from_text(text: [u8]) -> NodeTag {
+    if !std.bytes.starts_with(text, YAML_TAG) { return .Unknown(text.to_vec()) }
+    match std.bytes.to_str(text[YAML_TAG.len()..]) ?? "" {
+        "null" => .Implicit(.Null)
+        "bool" => .Implicit(.Bool)
+        "int" => .Implicit(.Int)
+        "float" => .Implicit(.Float)
+        "timestamp" => .Implicit(.Timestamp)
+        "str" => .Implicit(.Str)
+        "merge" => .Implicit(.Merge)
+        "value" => .Implicit(.Value)
+        "binary" => .Binary
+        "omap" | "pairs" => .Pairs
+        "set" => .Set
+        "seq" => .Seq
+        "map" => .Map
+        _ => .Unknown(text.to_vec())
+    }
+}
+
+pub struct Composer {
+    parser: Parser
+    src: Source
+    nodes: Vec<ConfigNode> = []
+    anchors: std.SecureMap<Vec<u8>, u64>
+}
+
+priv fn Composer.next(mut c: Composer) -> Event fails { LoadError } {
+    let event = c.parser.next_event() catch { e => fail load_error(e) }
+    event ?? Event { kind: .StreamEnd, start: Mark {} }
+}
+
+/// The root node. `None` if there is no document.
+pub fn Composer.single_document(mut c: Composer) -> Option<u64> fails { LoadError } {
+    // The start of the stream.
+    let _ = c.next()?
+    if c.next()?.kind == .StreamEnd { return .None }
+    let root = c.node(c.next()?)?
+    // The end of the document.
+    let _ = c.next()?
+    let event = c.next()?
+    if event.kind != .StreamEnd { fail problem_at(event.start, "but found another document") }
+    .Some(root)
+}
+
+/// The nesting is limited, so this can call itself.
+priv fn Composer.node(mut c: Composer, event: Event) -> u64 fails { LoadError } {
+    if event.kind == .Alias {
+        let name = if event.token is .Some(token) { token.name(c.src.bytes) } else { c.src.bytes[..0] }
+        let .Some(i) = c.anchors.index_of_slice_opt(name) else {
+            fail problem_about(event.start, "found undefined alias ", name)
+        }
+        return c.anchors.values_view()[i]
+    }
+    if event.anchor is .Some(anchor) {
+        if c.anchors.index_of_slice_opt(anchor.name(c.src.bytes)).is_some() {
+            fail problem_at(event.start, "second occurrence")
+        }
+    }
+
+    let id = c.nodes.len()
+    let (tag, content) = c.tag_and_content(event)
+    c.nodes.push(ConfigNode { tag, content, start: event.start })
+    if event.anchor is .Some(anchor) { c.anchors.insert(anchor.name(c.src.bytes).to_vec(), id) }
+
+    if event.kind == .SequenceStart {
+        let items: Vec<u64> = []
+        while true {
+            let next = c.next()?
+            if next.kind == .SequenceEnd { break }
+            items.push(c.node(next)?)
+        }
+        c.nodes[id].content = .Sequence(items)
+    } else if event.kind == .MappingStart {
+        let items: Vec<Pair> = []
+        while true {
+            let next = c.next()?
+            if next.kind == .MappingEnd { break }
+            let key = c.node(next)?
+            let value = c.node(c.next()?)?
+            items.push(Pair { key, value })
+        }
+        c.nodes[id].content = .Mapping(items)
+    }
+    id
+}
+
+/// Collections are empty at first.
+priv fn Composer.tag_and_content(c: Composer, event: Event) -> (NodeTag, Content) {
+    let explicit: Option<NodeTag> = .None
+    if event.tag is .Some(tag) {
+        let text = unescape_uri(c.parser.full_tag(tag))
+        if !std.bytes.eq(text, b"!") { explicit = .Some(NodeTag.from_text(text)) }
+    }
+    if event.kind == .SequenceStart { return (explicit ?? .Seq, .Sequence([])) }
+    if event.kind == .MappingStart { return (explicit ?? .Map, .Mapping([])) }
+
+    let scratch: Vec<u8> = []
+    let is_plain = true
+    let value: Vec<u8> = []
+    if event.token is .Some(token) {
+        is_plain = token.is_plain_scalar()
+        value.push_bytes(scalar_value(token, c.src, mut scratch))
+    }
+    let implicit: Implicit = if is_plain || event.tag.is_some() { resolve(value) } else { .Str }
+    (explicit ?? .Implicit(implicit), .Scalar(value))
+}

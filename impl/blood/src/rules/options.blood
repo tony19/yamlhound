@@ -1,0 +1,210 @@
+/// The options of rules, ready for use.
+namespace yamlhound
+
+pub enum Options {
+    Anchors(Anchors)
+    Braces(Brackets)
+    Brackets(Brackets)
+    Colons(Colons)
+    Commas(Commas)
+    Comments(Comments)
+    CommentsIndentation
+    DocumentEnd(DocumentEnd)
+    DocumentStart(DocumentStart)
+    EmptyLines(EmptyLines)
+    EmptyValues(EmptyValues)
+    FloatValues(FloatValues)
+    Hyphens(Hyphens)
+    Indentation(Indentation)
+    KeyDuplicates(KeyDuplicates)
+    KeyOrdering(KeyOrdering)
+    LineLength(LineLength)
+    NewLineAtEndOfFile
+    NewLines(NewLines)
+    OctalValues(OctalValues)
+    QuotedStrings(QuotedStrings)
+    TrailingSpaces
+    Truthy(Truthy)
+}
+
+/// Reads the options of a rule that `wrong_option` accepted, with the defaults filled in.
+pub struct OptionReader {
+    values: Values
+    /// The mapping with the options.
+    rule: u64
+    patterns: Patterns
+}
+
+/// `Null` if it isn't there.
+priv fn OptionReader.get(r: OptionReader, name: str) -> Data {
+    match r.values.get(r.rule, name) {
+        .Some(id) => r.values.all[id].clone()
+        .None => .Null
+    }
+}
+
+priv fn OptionReader.flag(r: OptionReader, name: str) -> bool {
+    match r.get(name) {
+        .Bool(b) => b
+        _ => false
+    }
+}
+
+priv fn OptionReader.int(r: OptionReader, name: str) -> Int {
+    match r.get(name) {
+        .Bool(b) => Int { value: Wide.of(if b { 1 } else { 0 }), is_bool: true }
+        .Int(value) => Int { value }
+        _ => Int.of(0)
+    }
+}
+
+/// Empty if it isn't a text.
+priv fn OptionReader.text(r: OptionReader, name: str) -> str {
+    match r.get(name) {
+        .Str(text) => std.bytes.to_str(text) ?? ""
+        _ => ""
+    }
+}
+
+priv fn OptionReader.strings(r: OptionReader, name: str) -> Vec<Vec<u8>> {
+    let .Some(id) = r.values.get(r.rule, name) else { return [] }
+    r.values.strings(id) ?? []
+}
+
+priv fn OptionReader.patterns(r: OptionReader, name: str) -> Vec<Pattern> {
+    let found: Vec<Pattern> = []
+    for text in r.strings(name) {
+        if r.patterns.find(text) is .Some(i) { found.push(r.patterns.all[i].clone()) }
+    }
+    found
+}
+
+priv fn OptionReader.brackets(r: OptionReader) -> Brackets {
+    Brackets {
+        forbid: match r.get("forbid") {
+            .Bool(true) => .Yes
+            .Str(_) => .NonEmpty
+            _ => .No
+        }
+        min: r.int("min-spaces-inside")
+        max: r.int("max-spaces-inside")
+        min_empty: r.int("min-spaces-inside-empty")
+        max_empty: r.int("max-spaces-inside-empty")
+    }
+}
+
+priv fn OptionReader.indentation(r: OptionReader) -> Indentation {
+    Indentation {
+        spaces: match r.get("spaces") {
+            .Int(n) => .Some(n)
+            _ => .None
+        }
+        indent_sequences: match r.get("indent-sequences") {
+            .Bool(true) => .Yes
+            .Str(text) => if std.bytes.eq(text, b"whatever") { .Whatever } else { .Consistent }
+            _ => .No
+        }
+        check_multi_line_strings: r.flag("check-multi-line-strings")
+    }
+}
+
+priv fn OptionReader.quoted_strings(r: OptionReader) -> QuotedStrings {
+    QuotedStrings {
+        quote_type: match r.text("quote-type") {
+            "single" => .Single
+            "double" => .Double
+            "consistent" => .Consistent
+            _ => .Any
+        }
+        required: match r.get("required") {
+            .Bool(b) => if b { .Yes } else { .No }
+            .Str(_) => .OnlyWhenNeeded
+            _ => .Neither
+        }
+        extra_required: r.patterns("extra-required")
+        extra_allowed: r.patterns("extra-allowed")
+        allow_quoted_quotes: r.flag("allow-quoted-quotes")
+        check_keys: r.flag("check-keys")
+    }
+}
+
+pub fn OptionReader.level(r: OptionReader) -> Level {
+    if r.text("level") == "warning" { .Warning } else { .Error }
+}
+
+/// The number of the `PathSpec` for files to ignore.
+pub fn OptionReader.ignore(r: OptionReader) -> Option<u64> {
+    match r.get("ignore") {
+        .Spec(number) => .Some(number)
+        _ => .None
+    }
+}
+
+pub fn OptionReader.read(r: OptionReader, rule: RuleId) -> Options {
+    match rule {
+        .Anchors => .Anchors(Anchors {
+            forbid_undeclared: r.flag("forbid-undeclared-aliases")
+            forbid_duplicated: r.flag("forbid-duplicated-anchors")
+            forbid_unused: r.flag("forbid-unused-anchors")
+        })
+        .Braces => .Braces(r.brackets())
+        .Brackets => .Brackets(r.brackets())
+        .Colons => .Colons(Colons {
+            max_before: r.int("max-spaces-before")
+            max_after: r.int("max-spaces-after")
+        })
+        .Commas => .Commas(Commas {
+            max_before: r.int("max-spaces-before")
+            min_after: r.int("min-spaces-after")
+            max_after: r.int("max-spaces-after")
+        })
+        .Comments => .Comments(Comments {
+            require_starting_space: r.flag("require-starting-space")
+            ignore_shebangs: r.flag("ignore-shebangs")
+            min_spaces_from_content: r.int("min-spaces-from-content")
+        })
+        .CommentsIndentation => .CommentsIndentation
+        .DocumentEnd => .DocumentEnd(DocumentEnd { present: r.flag("present") })
+        .DocumentStart => .DocumentStart(DocumentStart { present: r.flag("present") })
+        .EmptyLines => .EmptyLines(EmptyLines {
+            max: r.int("max")
+            max_start: r.int("max-start")
+            max_end: r.int("max-end")
+        })
+        .EmptyValues => .EmptyValues(EmptyValues {
+            in_block_mappings: r.flag("forbid-in-block-mappings")
+            in_flow_mappings: r.flag("forbid-in-flow-mappings")
+            in_block_sequences: r.flag("forbid-in-block-sequences")
+        })
+        .FloatValues => .FloatValues(FloatValues {
+            require_numeral_before_decimal: r.flag("require-numeral-before-decimal")
+            forbid_scientific_notation: r.flag("forbid-scientific-notation")
+            forbid_nan: r.flag("forbid-nan")
+            forbid_inf: r.flag("forbid-inf")
+        })
+        .Hyphens => .Hyphens(Hyphens { max_after: r.int("max-spaces-after") })
+        .Indentation => .Indentation(r.indentation())
+        .KeyDuplicates => .KeyDuplicates(KeyDuplicates {
+            forbid_duplicated_merge_keys: r.flag("forbid-duplicated-merge-keys")
+        })
+        .KeyOrdering => .KeyOrdering(KeyOrdering { ignored_keys: r.patterns("ignored-keys") })
+        .LineLength => .LineLength(LineLength {
+            max: r.int("max")
+            allow_non_breakable_words: r.flag("allow-non-breakable-words")
+            allow_non_breakable_inline_mappings: r.flag("allow-non-breakable-inline-mappings")
+        })
+        .NewLineAtEndOfFile => .NewLineAtEndOfFile
+        .NewLines => .NewLines(NewLines { dos: r.text("type") == "dos" })
+        .OctalValues => .OctalValues(OctalValues {
+            forbid_implicit: r.flag("forbid-implicit-octal")
+            forbid_explicit: r.flag("forbid-explicit-octal")
+        })
+        .QuotedStrings => .QuotedStrings(r.quoted_strings())
+        .TrailingSpaces => .TrailingSpaces
+        .Truthy => {
+            let allowed_values = r.strings("allowed-values")
+            allowed_values.sort_by { a, b => std.bytes.cmp(a, b) }
+            .Truthy(Truthy { allowed_values, check_keys: r.flag("check-keys") })
+        }
+    }
+}

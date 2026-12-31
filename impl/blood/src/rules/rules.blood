@@ -1,0 +1,201 @@
+/// The rules, and what they have in common.
+namespace yamlhound
+
+@derive(Copy, Eq, std.Name)
+pub enum Level { Warning, Error }
+
+@derive(Copy, Eq, std.Enum)
+pub enum RuleId {
+    Anchors
+    Braces
+    Brackets
+    Colons
+    Commas
+    Comments
+    @std.Name(text: "comments-indentation")
+    CommentsIndentation
+    @std.Name(text: "document-end")
+    DocumentEnd
+    @std.Name(text: "document-start")
+    DocumentStart
+    @std.Name(text: "empty-lines")
+    EmptyLines
+    @std.Name(text: "empty-values")
+    EmptyValues
+    @std.Name(text: "float-values")
+    FloatValues
+    Hyphens
+    Indentation
+    @std.Name(text: "key-duplicates")
+    KeyDuplicates
+    @std.Name(text: "key-ordering")
+    KeyOrdering
+    @std.Name(text: "line-length")
+    LineLength
+    @std.Name(text: "new-line-at-end-of-file")
+    NewLineAtEndOfFile
+    @std.Name(text: "new-lines")
+    NewLines
+    @std.Name(text: "octal-values")
+    OctalValues
+    @std.Name(text: "quoted-strings")
+    QuotedStrings
+    @std.Name(text: "trailing-spaces")
+    TrailingSpaces
+    Truthy
+}
+
+/// A set of rules is a number with one bit for each.
+pub fn RuleId.bit(id: RuleId) -> u32 { 1 << id.index().to_u32() }
+
+pub struct Problem {
+    line: u32
+    column: Wide
+    level: Level
+    text: Vec<u8>
+    /// `None` for syntax errors.
+    rule: Option<RuleId>
+}
+
+/// Collects the problems that rules find.
+pub struct Report {
+    problems: Vec<Problem>
+    /// The rule that is running.
+    rule: RuleId = .Anchors
+    level: Level = .Error
+}
+
+/// `line` and `column` count from 1.
+pub fn Report.add(mut r: Report, line: u32, column: u32, text: [u8]) {
+    r.add_wide(line, Wide.of(column.to_i64()), text)
+}
+
+pub fn Report.add_wide(mut r: Report, line: u32, column: Wide, text: [u8]) {
+    r.problems.push(Problem { line, column, level: r.level, text: text.to_vec(), rule: .Some(r.rule) })
+}
+
+/// A problem at a mark, which counts from 0.
+pub fn Report.add_at(mut r: Report, mark: Mark, text: [u8]) { r.add(mark.line + 1, mark.col + 1, text) }
+
+/// A message with a value from the file between double quotes.
+pub fn with_value(before: str, value: [u8], after: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(before)
+    out.push('"')
+    out.push_bytes(value)
+    out.push('"')
+    out.push_str(after)
+    out
+}
+
+/// yamllint crashes here. The rule reports nothing for this token or line, and must not have changed
+/// its state for it yet (D21).
+@derive(Copy)
+pub struct Crash {}
+
+/// A token and its neighbours.
+pub struct View {
+    src: Source
+    token: Token
+    prev: Option<Token>
+    next: Option<Token>
+    next_next: Option<Token>
+}
+
+priv fn kind_of(token: Option<Token>) -> Kind { if token is .Some(t) { t.kind } else { .MaybeKey } }
+
+/// `MaybeKey` if there is no previous token.
+pub fn View.prev_kind(v: View) -> Kind { kind_of(v.prev) }
+
+/// `MaybeKey` if there is no next token.
+pub fn View.next_kind(v: View) -> Kind { kind_of(v.next) }
+
+/// Whether the token is a plain scalar without a tag.
+pub fn View.is_untagged_plain(v: View) -> bool { v.token.is_plain_scalar() && v.prev_kind() != .Tag }
+
+/// Whether a key token is a `?`.
+pub fn View.is_explicit_key(v: View) -> bool {
+    v.token.start.pos < v.token.end.pos && v.src.byte(v.token.start.at()) == '?'
+}
+
+pub struct Comment {
+    src: Source
+    /// Both count from 1.
+    line: u32
+    column: u32
+    pos: u64
+    before: Token
+    after: Token
+    /// Column of the previous comment between the same tokens, and whether it was inline.
+    previous: Option<(u32, bool)>
+    /// How far the line with `before` is indented. Only set for a comment on a later line.
+    indent_before: u32
+}
+
+/// Whether there is a token before it on the line.
+pub fn Comment.is_inline(c: Comment) -> bool {
+    c.before.kind != .StreamStart && c.line == c.before.end.line + 1
+        && !ends_after_newline(c.src, c.before.end)
+}
+
+/// Some tokens end at the start of the next line.
+priv fn ends_after_newline(src: Source, end: Mark) -> bool {
+    end.pos > 0 && src.byte(end.at() - 1) == '\n'
+}
+
+/// A line up to `\n` or `\r\n`.
+@derive(Copy)
+pub struct Line {
+    src: Source
+    number: u32
+    start: u64
+    end: u64
+}
+
+pub fn Line.content(line: Line) -> [u8] from { line } { line.src.bytes[line.start..line.end] }
+
+/// What comes after the line, with its line break.
+pub fn Line.rest(line: Line) -> [u8] from { line } { line.src.text()[line.end..] }
+
+/// The code points from one place to another.
+pub fn distance(src: Source, from: u64, to: u64) -> i64 {
+    if from > to { return -distance(src, to, from) }
+    char_count(src.bytes[from..to]).to_i64()
+}
+
+/// How many spaces there may be. -1 is for no limit.
+pub struct Limit {
+    min: Int
+    max: Int
+    too_few: view str
+    too_many: view str
+}
+
+pub fn Limit.at_most(max: Int, too_many: view str) -> Limit from { too_many } {
+    Limit { min: Int.of(-1), max, too_few: "", too_many }
+}
+
+pub fn Limit.check(limit: Limit, spaces: i64, line: u32, column: u32, mut report: Report) {
+    let count = Wide.of(spaces)
+    if !limit.max.is_unset() && count > limit.max.value {
+        report.add(line + 1, column, limit.too_many)
+    } else if !limit.min.is_unset() && count < limit.min.value {
+        report.add(line + 1, column + 1, limit.too_few)
+    }
+}
+
+pub fn check_spaces_after(v: View, limit: Limit, mut report: Report) {
+    let .Some(next) = v.next else { return }
+    let end = v.token.end
+    if end.line != next.start.line { return }
+    let spaces = distance(v.src, end.at(), next.start.at())
+    limit.check(spaces, v.token.start.line, next.start.col, mut report)
+}
+
+pub fn check_spaces_before(v: View, limit: Limit, mut report: Report) {
+    let .Some(prev) = v.prev else { return }
+    let start = v.token.start
+    if prev.end.line != start.line || ends_after_newline(v.src, prev.end) { return }
+    let spaces = distance(v.src, prev.end.at(), start.at())
+    limit.check(spaces, start.line, start.col, mut report)
+}

@@ -1,0 +1,113 @@
+namespace yamlhound
+
+priv fn load(text: str) -> Config needs { std.os.Libc } fails { FatalError } {
+    let key = std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    Config.load(.Text(std.bytes.of_str(text)), .None, key)?
+}
+
+/// Empty if the config is valid.
+priv fn load_message(text: str) -> str needs { std.os.Libc } {
+    let _ = load(text) catch { error => return error.message.into_str_lossy() }
+    ""
+}
+
+priv fn check_error(text: str, expected: str) needs { std.os.Libc, std.test.Asserts } {
+    std.test.assert_eq_str(text, load_message(text), "invalid config: ${expected}")
+}
+
+priv fn is_valid(text: str) -> bool needs { std.os.Libc } { (try load(text)).is_ok() }
+
+test "extends the default config" {
+    provide { std.os.Libc } {
+        let config = load("extends: default\nrules: {braces: {forbid: true}, colons: disable}")?
+        assert config.rules[0].id == .Anchors && config.rules[1].id == .Braces
+        assert config.rules[2].id == .Brackets
+        assert config.rules.all { rule => rule.id != .Colons }
+        assert config.rules[1].options is .Braces(options) && options.forbid is .Yes
+    }
+}
+
+test "rules can share options" {
+    provide { std.os.Libc } {
+        check_error("rules: {colons: &a {}, hyphens: *a}",
+            "unknown option \"max-spaces-before\" for rule \"hyphens\"")
+        assert is_valid("rules: {hyphens: &a {}, colons: *a}")
+        assert is_valid("rules: {<<: {colons: enable}, hyphens: enable}")
+    }
+}
+
+test "config errors" {
+    provide { std.os.Libc } {
+        for (text, error) in [
+            ("", "not a mapping"),
+            ("a: b: c", "syntax error at 1:5: mapping values are not allowed here"),
+            ("a: *b", "syntax error at 1:4: found undefined alias 'b'"),
+            ("a: !x y",
+                "syntax error at 1:4: could not determine a constructor for the tag '!x'"),
+            ("a: 2020-13-45", "a value is not valid"),
+            ("? [a]\n: b", "syntax error at 1:3: found unhashable key"),
+            ("a\n--- b", "syntax error at 2:1: but found another document"),
+            ("rules: 1", "rules should be a mapping"),
+            ("rules: {a: enable}", "no such rule: \"a\""),
+            ("rules: {1: enable}", "rule names should be strings"),
+            ("rules: {colons: 1}",
+                "rule \"colons\": should be either \"enable\", \"disable\" or a mapping"),
+            ("rules: {colons: {1: 1}}", "option names should be strings"),
+            ("rules: {colons: {level: x}}", "level should be \"error\" or \"warning\""),
+            ("rules: {line-length: {max: x}}",
+                "option \"max\" of \"line-length\" should be int"),
+            ("rules: {braces: {forbid: 1}}",
+                "option \"forbid\" of \"braces\" should be in (<class 'bool'>, 'non-empty')"),
+            ("rules: {key-ordering: {ignored-keys: [1]}}",
+                "option \"ignored-keys\" of \"key-ordering\" should only contain values in [<class 'str'>]"),
+            ("rules: {key-ordering: {ignored-keys: ['(?i)a']}}",
+                "option \"ignored-keys\" of \"key-ordering\": unsupported regular expression \"(?i)a\""),
+            ("rules: {quoted-strings: {extra-allowed: [a]}}",
+                "quoted-strings: cannot use both \"required: true\" and \"extra-allowed\""),
+            ("extends: [a]", "extends should be a string"),
+            ("extends: /no/file", "[Errno 2] No such file or directory: '/no/file'"),
+            ("ignore: '!'", "invalid file pattern \"!\""),
+            ("compat: 1", "compat should be true or false"),
+            ("locale: x\nrules: {key-ordering: enable}", "unsupported locale \"x\""),
+        ] {
+            check_error(text, error)
+        }
+        let open = std.text.repeat("[", 491)
+        let close = std.text.repeat("]", 491)
+        check_error("a: ${open}${close}", "nested too deeply")
+    }
+}
+
+/// `&a0 {}`, and then mappings that each merge the one before.
+priv fn chain(length: u64, last: str) -> str {
+    let text = "x:\n  - &a0 {}\n"
+    for i in 1..length + 1 {
+        let before = i - 1
+        text.push("  - &a${i} {k${i}: x, <<: *a${before}}\n")
+    }
+    text.push(last)
+    text.push("rules: {}\n")
+    text
+}
+
+test "depth of merges" {
+    provide { std.os.Libc } {
+        assert is_valid(chain(490, ""))
+        assert is_valid(chain(489, "<<: *a489\n"))
+        for (length, last) in [
+            (491u64, ""),
+            (490u64, "<<: *a490\n"),
+            (490u64, "<<: [{}, *a490]\n"),
+            (100_000u64, ""),
+            // Merged from the end, before the others are.
+            (100_000u64, "<<: *a100000\n"),
+        ] {
+            check_error(chain(length, last), "merged too deeply")
+        }
+        check_error("&a {<<: *a, rules: {}}", "merged too deeply")
+        check_error("x: &a {y: &b {<<: *a}, <<: *b}\nrules: {}", "merged too deeply")
+        // Of two merge keys, the first doesn't count.
+        assert is_valid("&a {<<: *a, <<: {}, rules: {}}")
+        assert is_valid("{<<: [], rules: {}}")
+    }
+}

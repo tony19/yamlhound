@@ -344,6 +344,11 @@ def run_tests():
     """Run yamllint's tests with hooks. Returns the unittest result."""
     source = os.path.join(CORPUS, 'yamllint-src')
     sys.path.append(source)    # after the installed yamllint
+    # Settings of whoever runs this would change what the tests expect.
+    # GitHub sets GITHUB_ACTIONS, which selects another output format.
+    for name in ENV_NAMES:
+        if name != 'HOME':
+            os.environ.pop(name, None)
     start = os.getcwd()
     streams = sys.stdin, sys.stdout, sys.stderr    # some tests lose them
     # Outside the repository, because yamllint looks for config in parent

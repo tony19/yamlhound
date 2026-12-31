@@ -1,0 +1,95 @@
+/// The text being scanned, and what can be said about a position in it.
+namespace yamlhound
+
+/// Text to scan. It ends with a NUL that isn't part of it, and has no other.
+@derive(Copy)
+pub struct Source {
+    bytes: [u8]
+    compat: bool
+    /// Limits numbers in directives as Python does for config files.
+    config: bool = false
+    priv has_quoted_only: bool
+}
+
+pub fn Source.new(bytes: [u8], compat: bool) -> Source from { bytes } {
+    Source { bytes, compat, has_quoted_only: !compat && has_quoted_only(bytes) }
+}
+
+/// The text without the NUL.
+pub fn Source.text(src: Source) -> [u8] from { src } { src.bytes[..src.bytes.len() - 1] }
+
+/// The byte at `at`, or NUL after the end.
+@inline
+pub fn Source.byte(src: Source, at: u64) -> u8 {
+    if at < src.bytes.len() { src.bytes[at] } else { 0 }
+}
+
+/// Length of the line break at `at`, or 0.
+pub fn Source.line_break(src: Source, at: u64) -> u64 {
+    match src.byte(at) {
+        '\n' => 1
+        '\r' => if src.byte(at + 1) == '\n' { 2 } else { 1 }
+        0xc2 => if src.compat && src.byte(at + 1) == 0x85 { 2 } else { 0 }
+        0xe2 => {
+            let last = src.byte(at + 2)
+            let found = src.compat && src.byte(at + 1) == 0x80 && (last == 0xa8 || last == 0xa9)
+            if found { 3 } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+pub fn Source.at_line_end(src: Source, at: u64) -> bool {
+    src.byte(at) == 0 || src.line_break(at) > 0
+}
+
+pub fn Source.line_end(src: Source, from: u64) -> u64 {
+    let at = from
+    while !src.at_line_end(at) { at += 1 }
+    at
+}
+
+/// At white space, a line break or the end.
+pub fn Source.at_blank(src: Source, at: u64) -> bool {
+    is_tab_or_space(src.byte(at)) || src.at_line_end(at)
+}
+
+/// Like `at_blank`, but in compat a tab doesn't count.
+pub fn Source.at_separator(src: Source, at: u64) -> bool {
+    if src.compat && src.byte(at) == '\t' { false } else { src.at_blank(at) }
+}
+
+/// At `---` or `...` with a blank after it.
+pub fn Source.at_document_marker(src: Source, at: u64) -> bool {
+    let b = src.byte(at)
+    (b == '-' || b == '.') && src.byte(at + 1) == b && src.byte(at + 2) == b && src.at_blank(at + 3)
+}
+
+pub fn Source.at_bom(src: Source, at: u64) -> bool {
+    src.byte(at) == 0xef && src.byte(at + 1) == 0xbb && src.byte(at + 2) == 0xbf
+}
+
+/// Only spaces, and at most a byte order mark, are between the start of the line and `at`.
+pub fn Source.only_spaces_before(src: Source, at: u64) -> bool {
+    let start = at
+    while start > 0 && src.bytes[start - 1] == ' ' { start -= 1 }
+    if start == 0 { return true }
+    let before = src.bytes[start - 1]
+    before == '\n' || before == '\r' || start >= 3 && src.at_bom(start - 3)
+}
+
+/// The first character before `end` that is only allowed in quotes.
+pub fn Source.quoted_only(src: Source, from: u64, end: u64) -> Option<u64> {
+    if !src.has_quoted_only { return .None }
+    for at in from..end {
+        if is_quoted_only(src.bytes, at) { return .Some(at) }
+    }
+    .None
+}
+
+/// The character at `at` as `%r` prints it.
+pub fn Source.repr(src: Source, at: u64) -> str {
+    let start = std.num.min(at, src.bytes.len() - 1)
+    let end = std.num.min(start + char_at(src.bytes, start).len, src.bytes.len())
+    repr(src.bytes[start..end]).into_str_lossy()
+}

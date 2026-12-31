@@ -1,0 +1,235 @@
+/// What a plain scalar means: PyYAML's implicit types, with yamllint's change that makes `0o17` an
+/// integer.
+namespace yamlhound
+
+@derive(Copy, Eq)
+pub enum Implicit {
+    Bool
+    Float
+    Int
+    Merge
+    Null
+    Timestamp
+    Value
+    Yaml
+    Str
+}
+
+/// The `$` of Python's regular expressions also matches before a last newline.
+pub fn without_last_newline(text: [u8]) -> [u8] from { text } {
+    if std.bytes.ends_with(text, b"\n") { text[..text.len() - 1] } else { text }
+}
+
+pub fn resolve(value: [u8]) -> Implicit {
+    if value.is_empty() { return .Null }
+    let first = value[0]
+    if first == '\n' { return .Str }
+    let text = without_last_newline(value)
+    if first == '.' || first == '-' || first == '+' || is_digit(first) {
+        if is_float(text) { return .Float }
+        if is_int(text) { return .Int }
+        if is_timestamp(text) { return .Timestamp }
+        return .Str
+    }
+    if text.len() == 1 {
+        return match first {
+            '~' => .Null
+            '=' => .Value
+            '!' | '&' | '*' => .Yaml
+            _ => .Str
+        }
+    }
+    if text.len() > 5 { return .Str }
+    match std.bytes.to_str(text) ?? "" {
+        "yes" | "Yes" | "YES" | "no" | "No" | "NO" => .Bool
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE" => .Bool
+        "on" | "On" | "ON" | "off" | "Off" | "OFF" => .Bool
+        "null" | "Null" | "NULL" => .Null
+        "<<" => .Merge
+        _ => .Str
+    }
+}
+
+pub fn strip_sign(text: [u8]) -> [u8] from { text } {
+    if !text.is_empty() && (text[0] == '-' || text[0] == '+') { text[1..] } else { text }
+}
+
+pub fn is_all_digits(text: [u8]) -> bool { text.all { b => is_digit(b) } }
+
+/// How many digits are at the start.
+pub fn count_digits(text: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && is_digit(text[n]) { n += 1 }
+    n
+}
+
+priv fn count_digits_or_underscores(text: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && (is_digit(text[n]) || text[n] == '_') { n += 1 }
+    n
+}
+
+priv fn is_int(text: [u8]) -> bool {
+    let number = strip_sign(text)
+    if number.is_empty() || !is_digit(number[0]) { return false }
+    if number[0] != '0' {
+        let rest = number[count_digits_or_underscores(number)..]
+        return rest.is_empty() || base60_groups(rest) == rest.len()
+    }
+    if number.len() == 1 { return true }
+    let second = number[1]
+    if second != 'b' && second != 'x' && second != 'o' { return is_octal(number[1..]) }
+    let digits = number[2..]
+    if digits.is_empty() { return false }
+    match second {
+        'b' => digits.all { b => b == '0' || b == '1' || b == '_' }
+        'x' => digits.all { b => b == '_' || hex_digit(b).is_some() }
+        _ => is_octal(digits)
+    }
+}
+
+priv fn is_octal(digits: [u8]) -> bool { digits.all { b => b >= '0' && b <= '7' || b == '_' } }
+
+/// The length of the `:59` groups at the start.
+priv fn base60_groups(text: [u8]) -> u64 {
+    let at: u64 = 0
+    while at + 1 < text.len() && text[at] == ':' && is_digit(text[at + 1]) {
+        let has_two = at + 2 < text.len() && text[at + 1] <= '5' && is_digit(text[at + 2])
+        at += if has_two { 3 } else { 2 }
+    }
+    at
+}
+
+priv fn is_float(text: [u8]) -> bool {
+    let number = strip_sign(text)
+    let has_sign = number.len() < text.len()
+    if number.is_empty() { return false }
+    if number[0] == '.' {
+        if is_infinite(number) { return true }
+        if has_sign { return false }
+        if is_not_a_number(number) { return true }
+        if number.len() == 1 || !is_digit(number[1]) { return false }
+        return is_exponent(number[1 + count_digits_or_underscores(number[1..])..])
+    }
+    if !is_digit(number[0]) { return false }
+    let rest = number[count_digits_or_underscores(number)..]
+    if rest.is_empty() { return false }
+    if rest[0] == '.' { return is_exponent(rest[1 + count_digits_or_underscores(rest[1..])..]) }
+    let end = base60_groups(rest)
+    if end == 0 || end == rest.len() || rest[end] != '.' { return false }
+    let fraction = rest[end + 1..]
+    count_digits_or_underscores(fraction) == fraction.len()
+}
+
+/// Nothing, or like `e+5`.
+priv fn is_exponent(text: [u8]) -> bool {
+    if text.is_empty() { return true }
+    if text.len() < 3 || text[0] != 'e' && text[0] != 'E' { return false }
+    (text[1] == '-' || text[1] == '+') && is_all_digits(text[2..])
+}
+
+pub fn is_infinite(text: [u8]) -> bool {
+    std.bytes.eq(text, b".inf") || std.bytes.eq(text, b".Inf") || std.bytes.eq(text, b".INF")
+}
+
+pub fn is_not_a_number(text: [u8]) -> bool {
+    std.bytes.eq(text, b".nan") || std.bytes.eq(text, b".NaN") || std.bytes.eq(text, b".NAN")
+}
+
+@derive(Copy)
+pub struct Timestamp {
+    year: u32
+    month: u32
+    day: u32
+    time: Option<(u32, u32, u32)> = .None
+    /// Hours and minutes from UTC, without the sign.
+    offset: Option<(u32, u32)> = .None
+}
+
+priv fn is_timestamp(text: [u8]) -> bool {
+    parse_timestamp(text) is .Some(t) && (t.time.is_some() || text.len() == 10)
+}
+
+/// Reads a time as PyYAML's constructor does.
+pub fn parse_timestamp(text: [u8]) -> Option<Timestamp> {
+    let r = DigitReader { text }
+    let year = r.number(4, 4)
+    let month = r.number_after('-', 1, 2)
+    let day = r.number_after('-', 1, 2)
+    if r.failed { return .None }
+    let result = Timestamp { year, month, day }
+    if r.at == text.len() { return .Some(result) }
+
+    if !r.skip_blanks() && !r.take('T') && !r.take('t') { return .None }
+    let hour = r.number(1, 2)
+    let minute = r.number_after(':', 2, 2)
+    let second = r.number_after(':', 2, 2)
+    if r.failed { return .None }
+    result.time = .Some((hour, minute, second))
+    if r.take('.') { r.at += count_digits(text[r.at..]) }
+    if r.at == text.len() { return .Some(result) }
+
+    let _ = r.skip_blanks()
+    if !r.take('Z') {
+        if !r.take('-') && !r.take('+') { return .None }
+        let hours = r.number(1, 2)
+        let minutes: u32 = if r.take(':') { r.number(2, 2) } else { 0 }
+        result.offset = .Some((hours, minutes))
+    }
+    if r.failed || r.at < text.len() { .None } else { .Some(result) }
+}
+
+@derive(Copy)
+struct DigitReader {
+    priv text: [u8]
+    priv at: u64 = 0
+    /// Something that had to come next was missing.
+    priv failed: bool = false
+}
+
+priv fn DigitReader.number(mut r: DigitReader, min: u64, max: u64) -> u32 {
+    let value: u32 = 0
+    let count: u64 = 0
+    while count < max && r.at < r.text.len() && is_digit(r.text[r.at]) {
+        value = value * 10 + r.text[r.at].to_u32() - '0'
+        r.at += 1
+        count += 1
+    }
+    if count < min { r.failed = true }
+    value
+}
+
+priv fn DigitReader.number_after(mut r: DigitReader, before: u8, min: u64, max: u64) -> u32 {
+    if !r.take(before) { r.failed = true }
+    r.number(min, max)
+}
+
+priv fn DigitReader.take(mut r: DigitReader, b: u8) -> bool {
+    if r.at == r.text.len() || r.text[r.at] != b { return false }
+    r.at += 1
+    true
+}
+
+priv fn DigitReader.skip_blanks(mut r: DigitReader) -> bool {
+    let start = r.at
+    while r.at < r.text.len() && is_tab_or_space(r.text[r.at]) { r.at += 1 }
+    r.at > start
+}
+
+priv fn all_are(kind: Implicit, values: str) -> bool {
+    values.split(" ").all { value => resolve(value) == kind }
+}
+
+test "implicit types" {
+    assert all_are(.Bool, "yes No TRUE off")
+    assert all_are(.Str, "YeS y nO 0o 0b 0x 08 09 1:60 1:2:345 1e5 1.5e5 +.5 +.nan .iNf ._ - + 1__a")
+    assert all_are(.Float, "1. 1.5 -1_0.5 .5 .5_e+3 1.5e+5 1.e-3 1:59.5 -.inf .NaN 0.0_")
+    assert all_are(.Int, "0 -0 +12 1_000 017 0_ 0b1_0 0xfF_ 0o17 -0o7_ 1:59 1:2:3 190:20:30")
+    assert all_are(.Merge, "<<") && all_are(.Null, "~ null Null NULL")
+    assert all_are(.Value, "=") && all_are(.Yaml, "& * !")
+    assert all_are(.Timestamp, "2001-12-14 2001-1-1T1:02:03 2001-12-14t21:59:43.10-05:00")
+    assert all_are(.Str, "2001-1-1 2001-12-14T 2001-12-14T1:2:3 2001-12-14T01:02:03+ 201-12-14")
+    assert resolve("2001-12-14 \t 21:59:43. Z") == .Timestamp
+    assert resolve("") == .Null && resolve("\n") == .Str
+    assert resolve("12\n") == .Int && resolve("12\n\n") == .Str
+}

@@ -1,0 +1,319 @@
+/// The program: finds the config and the files, and prints the problems.
+namespace yamlhound
+
+priv const EXIT_ERROR: u8 = 255
+priv const EXIT_USAGE: u8 = 2
+
+/// More files at once than this never help. It is also the most that `std.tasks` can do.
+priv const MAX_THREADS: u64 = 64
+
+priv const STDOUT: i32 = 1
+priv const STDERR: i32 = 2
+
+/// Returns the exit code.
+pub fn run_program() -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.FsSys, std.sys.Stdio, std.tasks.Tasks } {
+    let words: Vec<Vec<u8>> = []
+    for arg in std.os.args_bytes() { words.push(from_os(arg.view_of())) }
+    let args = parse_args(words) catch {
+        Exit.Help => {
+            write_stdout(std.bytes.of_str("${USAGE}${HELP}"))
+            return 0
+        }
+        Exit.Version => {
+            write_stdout(b"yamlhound 0.1.0\n")
+            return 0
+        }
+        Exit.Usage(problem) => {
+            let message = std.bytes.of_str(USAGE)
+            message.push_str("yamlhound: error: ")
+            message.push_bytes(problem)
+            print_error(message)
+            return EXIT_USAGE
+        }
+    }
+    let (config, encoding) = load_config(args) catch {
+        error => {
+            print_error(error.message)
+            return EXIT_ERROR
+        }
+    }
+    config.compat = args.compat ?? config.compat
+    if args.list_files { list_files(args, config) } else { lint_all(args, config, encoding) }
+}
+
+priv fn print_error(message: [u8]) needs { std.os.Libc } {
+    let out: Vec<u8> = []
+    push_message(mut out, message)
+    out.push('\n')
+    // There is nowhere to report that this fails.
+    write_all(STDERR, out) ?? ()
+}
+
+/// If this fails, the program ends: nobody would see the rest.
+priv fn write_stdout(text: [u8]) needs { std.os.Libc } {
+    write_all(STDOUT, text) catch {
+        e => {
+            if e.code != std.os.EPIPE { print_error(os_error(e, .None).message) }
+            std.os.exit(EXIT_ERROR)
+        }
+    }
+}
+
+// Config
+
+priv fn load_config(args: Args) -> (Config, Option<Encoding>)
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.FsSys } fails { FatalError } {
+    let encoding: Option<Encoding> = .None
+    if std.os.env_bytes("YAMLLINT_FILE_ENCODING") is .Some(name) {
+        encoding = Encoding.from_name(name.view_of())
+        if encoding.is_none() {
+            let start = "unsupported YAMLLINT_FILE_ENCODING \""
+            let message = std.bytes.of_str(start)
+            message.push_bytes(from_os(name.view_of()))
+            message.push('"')
+            fail FatalError { message }
+        }
+        print_error(b"YAMLLINT_FILE_ENCODING is meant for temporary workarounds")
+    }
+    let hash_key = std.crypto.SipKey.random() catch { e => fail os_error(e, .None) }
+    let config = Config.load(find_config(args)?, encoding, hash_key)?
+    (config, encoding)
+}
+
+priv fn find_config(args: Args) -> Origin needs { std.os.Libc, std.sys.Env, std.sys.FsSys }
+    fails { FatalError } {
+    if args.config_data is .Some(data) {
+        if data.is_empty() || std.bytes.count_byte(data, ':') > 0 { return .Text(data.clone()) }
+        let text = b"extends: ".to_vec()
+        text.push_bytes(data)
+        return .Text(text)
+    }
+    if args.config_file is .Some(path) { return .File(argument_path(path)) }
+    if find_project_config() is .Some(path) { return .File(path) }
+    let path = user_config()?
+    if is_file(path) { return .File(path) }
+    .Text(b"extends: default".to_vec())
+}
+
+/// An argument can always be a path.
+priv fn argument_path(text: [u8]) -> Vec<u8> { to_os(text) ?? [] }
+
+/// Looks in the current folder and the ones around it, up to the home folder.
+priv fn find_project_config() -> Option<Vec<u8>>
+    needs { std.os.Libc, std.sys.Env, std.sys.FsSys } {
+    let current = current_folder()
+    let home = normalize(join_path(current, expand_home(b"~")))
+    let folder = normalize(current)
+    let path = b"./".to_vec()
+    while true {
+        for name in [".yamllint", ".yamllint.yaml", ".yamllint.yml"] {
+            let file = path.clone()
+            file.push_str(name)
+            if is_file(file) { return .Some(file) }
+        }
+        if folder.is_empty() || std.bytes.eq(folder, home) { break }
+        while folder.try_pop() is .Some(b) && b != '/' {}
+        path.push_str("../")
+    }
+    .None
+}
+
+priv fn current_folder() -> Vec<u8> needs { std.sys.FsSys } {
+    let buffer = Vec.filled(0x1000, 0u8)
+    if std.sys.FsSys.getcwd(mut buffer) == 0 { return b"/".to_vec() }
+    buffer[..std.bytes.find_byte(buffer, 0, buffer.len(), 0)].to_vec()
+}
+
+/// Removes `.` and `..` from an absolute path without looking at the disk, as Python's `abspath` does.
+/// The root is empty.
+fn normalize(path: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = []
+    let start: u64 = 0
+    while start < path.len() {
+        let end = std.bytes.find_byte(path, start, path.len(), '/')
+        let part = path[start..end]
+        if std.bytes.eq(part, b"..") {
+            while result.try_pop() is .Some(b) && b != '/' {}
+        } else if !part.is_empty() && !std.bytes.eq(part, b".") {
+            result.push('/')
+            result.push_bytes(part)
+        }
+        start = end + 1
+    }
+    result
+}
+
+priv fn user_config() -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { FatalError } {
+    if std.os.env_bytes("YAMLLINT_CONFIG_FILE") is .Some(path) {
+        let bytes = path.view_of()
+        let start = bytes[..std.bytes.find_byte(bytes, 0, bytes.len(), '/')]
+        if start.len() > 1 && start[0] == '~' {
+            let message = from_os(start)
+            message.push_str(" in YAMLLINT_CONFIG_FILE is not supported")
+            fail FatalError { message }
+        }
+        return expand_home(bytes)
+    }
+    if std.os.env_bytes("XDG_CONFIG_HOME") is .Some(folder) {
+        return join_path(folder.view_of(), b"yamllint/config")
+    }
+    expand_home(b"~/.config/yamllint/config")
+}
+
+/// Replaces a `~` at the start.
+priv fn expand_home(path: [u8]) -> Vec<u8> needs { std.sys.Env } {
+    if !std.bytes.starts_with(path, b"~") { return path.to_vec() }
+    let .Some(home) = std.os.env_bytes("HOME") else { return path.to_vec() }
+    let result = home.view_of().to_vec()
+    while std.bytes.ends_with(result, b"/") { let _ = result.try_pop() }
+    result.push_bytes(path[1..])
+    if result.is_empty() { result.push('/') }
+    result
+}
+
+// Files
+
+priv fn find_files(items: [Vec<u8>], config: Config) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let files: Vec<Vec<u8>> = []
+    for item in items {
+        let path = argument_path(item)
+        if !is_folder(path) {
+            files.push(path)
+            continue
+        }
+        walk(path) { file =>
+            let name = from_os(file)
+            if config.is_yaml_file(name) && !config.is_file_ignored(name) {
+                files.push(file.to_vec())
+            }
+        }
+    }
+    files
+}
+
+priv fn list_files(args: Args, config: Config) -> u8 needs { std.os.Libc } {
+    let out: Vec<u8> = []
+    for file in find_files(args.files, config) {
+        if config.is_file_ignored(from_os(file)) { continue }
+        out.push_bytes(file)
+        out.push('\n')
+    }
+    write_stdout(out)
+    0
+}
+
+priv fn detect_format() -> Format needs { std.sys.Env, std.sys.Stdio } {
+    let is_github = std.os.env_bytes("GITHUB_ACTIONS").is_some()
+        && std.os.env_bytes("GITHUB_WORKFLOW").is_some()
+    if is_github { return .Github }
+    if std.sys.Stdio.is_tty(STDOUT) { .Colored } else { .Standard }
+}
+
+// Linting
+
+@derive(Copy, Eq, Ord)
+priv enum Severity { Clean, Warning, Error }
+
+/// The output for a file and its worst problem.
+priv struct FileResult {
+    text: Vec<u8> = []
+    severity: Severity = .Clean
+}
+
+/// What is needed for each file.
+priv struct FileLinter {
+    config: Config
+    encoding: Option<Encoding>
+    format: Format
+    no_warnings: bool
+}
+
+priv fn FileLinter.lint_file(l: FileLinter, file: [u8]) -> FileResult needs { std.os.Libc }
+    fails { FatalError } {
+    let name = from_os(file)
+    let path = if std.bytes.starts_with(name, b"./") { name[2..] } else { name[..] }
+    if l.config.is_file_ignored(path) {
+        check_readable(file)?
+        return FileResult {}
+    }
+    l.lint(read_file(file)?, path, name)
+}
+
+priv fn FileLinter.lint_stdin(l: FileLinter) -> FileResult needs { std.os.Libc }
+    fails { FatalError } {
+    if l.config.is_file_ignored(b"") { return FileResult {} }
+    l.lint(read_stdin()?, b"", b"stdin")
+}
+
+priv fn FileLinter.lint(l: FileLinter, move data: Vec<u8>, path: [u8], name: [u8]) -> FileResult {
+    let problems = lint(data, l.encoding, l.config, path)
+    let result = FileResult {}
+    for problem in problems {
+        let severity: Severity = if problem.level == .Error { .Error } else { .Warning }
+        result.severity = std.num.max(result.severity, severity)
+    }
+    if l.no_warnings { problems.retain { problem => problem.level == .Error } }
+    write_problems(mut result.text, l.format, name, problems)
+    result
+}
+
+/// Shows results in the order of the files, whatever the order in which they are ready.
+priv struct Printer {
+    /// Those that must wait for an earlier one.
+    waiting: Vec<Option<std.Result<FileResult, FatalError>>>
+    next: u64 = 0
+    highest: Severity = .Clean
+}
+
+/// Prints this result and the ones that waited for it, unless it must wait itself.
+priv fn Printer.add(mut p: Printer, index: u64, move result: std.Result<FileResult, FatalError>)
+    needs { std.os.Libc } {
+    p.waiting[index] = .Some(result)
+    while p.next < p.waiting.len() {
+        let .Some(ready) = std.mem.take(mut p.waiting[p.next]) else { break }
+        p.next += 1
+        p.show(ready)
+    }
+}
+
+/// An error ends the program at once, even if other threads are still busy.
+priv fn Printer.show(mut p: Printer, move result: std.Result<FileResult, FatalError>)
+    needs { std.os.Libc } {
+    match result {
+        .Ok(ready) => {
+            if !ready.text.is_empty() { write_stdout(ready.text) }
+            p.highest = std.num.max(p.highest, ready.severity)
+        }
+        .Err(error) => {
+            print_error(error.message)
+            std.os.exit(EXIT_ERROR)
+        }
+    }
+}
+
+priv fn lint_all(args: Args, move config: Config, encoding: Option<Encoding>) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let files = find_files(args.files, config)
+    let format = args.format ?? detect_format()
+    let linter = FileLinter { config, encoding, format, no_warnings: args.no_warnings }
+    let jobs = std.num.min(std.num.min(args.jobs, files.len()), MAX_THREADS)
+    let printer = Printer { waiting: [] }
+    if jobs > 1 {
+        for _ in 0..files.len() { printer.waiting.push(.None) }
+        let shared = std.sync.Mutex.new(printer)
+        std.tasks.for_n_unordered(files.len(), jobs) { i =>
+            let result = try linter.lint_file(files[i])
+            shared.with { mut p => p.add(i, result) }
+        }
+        printer = shared.into_inner()
+    } else {
+        for file in files { printer.show(try linter.lint_file(file)) }
+    }
+    if args.stdin { printer.show(try linter.lint_stdin()) }
+    match printer.highest {
+        .Error => 1
+        .Warning => if args.strict { 2 } else { 0 }
+        .Clean => 0
+    }
+}

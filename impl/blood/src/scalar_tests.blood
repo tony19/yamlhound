@@ -1,0 +1,59 @@
+namespace yamlhound
+
+/// The value of the first scalar.
+priv fn first_scalar(yaml: str, compat: bool) -> str {
+    let bytes = std.bytes.of_str(yaml)
+    bytes.push(0)
+    let s = Scanner.new(Source.new(bytes, compat))
+    let index: u64 = 0
+    while (s.token(index) ?? .None) is .Some(token) {
+        if token.kind == .Scalar {
+            let scratch: Vec<u8> = []
+            let value = scalar_value(token, s.src, mut scratch)
+            assert value.is_empty() == token.empty
+            return std.bytes.to_str(value) ?? "?"
+        }
+        index += 1
+    }
+    "none"
+}
+
+priv fn is_value(yaml: str, expected: str) -> bool {
+    first_scalar(yaml, false) == expected && first_scalar(yaml, true) == expected
+}
+
+test "plain scalars" {
+    assert is_value("a b  c # x", "a b  c")
+    assert is_value("a\n  b\n\n\n  c\n", "a b\n\nc")
+    assert is_value("a \r\n  b\r\r c", "a b\nc")
+    assert first_scalar("a\u{2028} b", true) == "a\u{2028}b"
+    assert first_scalar("a\u{85} b", true) == "a b"
+    assert first_scalar("a\u{2028} b", false) == "a\u{2028} b"
+    assert first_scalar("a\tb", false) == "a\tb"
+}
+
+test "quoted scalars" {
+    assert is_value("''", "")
+    assert is_value("'it''s \\'", "it's \\")
+    assert is_value("'a  \n  b\n\n c '", "a b\nc ")
+    assert is_value(r#""\x41\u00e9\U0001f600\0\N\"\/""#, "Aé😀\0\u{85}\"/")
+    assert is_value("\"a \\\n  b\\\n\n c\"", "a b\nc")
+    assert is_value("\"\\\n  \"", "")
+    assert is_value("\"\n\"", " ")
+}
+
+test "block scalars" {
+    assert is_value("|\n a\n  b\n\n", "a\n b\n")
+    assert is_value("|+\n a\n\n", "a\n\n")
+    assert is_value("|-\n a\n\n", "a")
+    assert is_value(">\n a\n b\n\n c\n  d\n e\n", "a b\nc\n d\ne\n")
+    assert is_value(">\n\n a\n", "\na\n")
+    assert is_value("|2 # x\n   a", " a")
+    assert is_value("|\n\n", "")
+    assert is_value("|+\n\n", "\n")
+    assert first_scalar("|\na\n b\n", false) == "a\n b\n"
+}
+
+test "URI escapes" {
+    assert std.bytes.eq(unescape_uri(b"a%C3%a9%"), "aé%")
+}
