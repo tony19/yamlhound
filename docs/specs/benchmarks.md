@@ -6,7 +6,10 @@ How the original, the Rust version and the Blood version are compared.
 - Algorithm, data layout where possible, and threading model.
 - Handwritten hot path, config loader and ignore matching. The regex engine is the only library.
 - Plain file reads (no mmap), one buffered write per file.
-- No explicit SIMD.
+- No explicit SIMD in our code. SIMD inside a language's standard library is allowed, because every program in that
+  language gets it. Blood's library uses it to search bytes and to check UTF-8. In Rust the compiler vectorizes our
+  own search loop. The report says so, and also gives a Rust build that searches with `memchr`, which `regex` already
+  brings in. That build shows how much this matters, and isn't the headline.
 - Close to zero allocations per token. Allocation counts are reported, because Blood keeps small freed blocks per
   thread and Rust uses the system allocator.
 - Effort: the same number of optimization rounds, and ideas from one port are offered to the other.
