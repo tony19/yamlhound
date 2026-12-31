@@ -27,6 +27,12 @@ How the original, the Rust version and the Blood version are compared.
 1. Original vs both ports, compat mode, one thread.
 2. Rust vs Blood, fixed mode, one thread.
 
+The number for the second one, which [ADR 0006](../adr/0006-choosing-the-winner.md) uses: the whole program's wall time
+for each corpus with each of the two configs, Blood divided by Rust, and the geometric mean of those four ratios. The
+in-process results are reported next to it, and the report says so if they disagree.
+
+`bench/build.sh` builds what is timed, and `bench/measure.py` runs all of this.
+
 Both ports run every workload in both modes.
 
 | Workload | Shows |

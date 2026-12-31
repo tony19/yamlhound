@@ -1,0 +1,2 @@
+# The default rules, without the effect of any config file nearby.
+extends: default
