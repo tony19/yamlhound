@@ -5,6 +5,7 @@
 //!
 //! The options are those of the program. Prints one line for each round after
 //! the first: time, CPU time, instructions, and allocations with their bytes.
+//! CPU time and instructions are only measured on macOS, and 0 elsewhere.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,12 +46,14 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
 }
 
 /// CPU time in milliseconds and instructions of this process so far, from
 /// macOS's `rusage_info_v4`.
+#[cfg(target_os = "macos")]
 fn usage() -> (f64, u64) {
     const VERSION: i32 = 4;
     /// The clock of Apple's processors ticks 24 million times a second.
@@ -62,6 +65,11 @@ fn usage() -> (f64, u64) {
     assert_eq!(result, 0);
     let (user, system, instructions) = (info[2], info[3], info[31]);
     ((user + system) as f64 / TICKS_PER_MS, instructions)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn usage() -> (f64, u64) {
+    (0.0, 0)
 }
 
 fn main() {
