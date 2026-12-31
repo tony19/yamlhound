@@ -1,0 +1,399 @@
+/// Config files: finding out which rules to use, and how.
+///
+/// The order of the checks decides which error is reported (D31), and shared values are changed in
+/// place, so this follows yamllint step by step.
+namespace yamlhound
+
+/// As many files as can extend each other (D24).
+priv const MAX_FILES: u64 = 490
+
+pub struct Rule {
+    id: RuleId
+    level: Level
+    options: Options
+    /// A number in the `specs` of the config.
+    ignore: Option<u64>
+}
+
+pub struct Config {
+    /// In the order of the config, which is also the order of their problems.
+    rules: Vec<Rule>
+    compat: bool
+    hash_key: std.crypto.SipKey
+    priv specs: Vec<PathSpec>
+    priv ignore: PathSpec
+    priv yaml_files: PathSpec
+}
+
+/// Paths are in Python's form.
+pub fn Config.is_file_ignored(c: Config, path: [u8]) -> bool { c.ignore.matches(path) }
+
+pub fn Config.is_yaml_file(c: Config, path: [u8]) -> bool {
+    let start = path.len()
+    while start > 0 && path[start - 1] != '/' { start -= 1 }
+    c.yaml_files.matches(path[start..])
+}
+
+pub fn Config.is_rule_ignored(c: Config, rule: Rule, path: [u8]) -> bool {
+    if rule.ignore is .Some(spec) { c.specs[spec].matches(path) } else { false }
+}
+
+/// Where a config comes from.
+pub enum Origin {
+    /// Text in Python's form.
+    Text(Vec<u8>)
+    File(Vec<u8>)
+    /// The name that a config extends.
+    Base(Vec<u8>)
+}
+
+/// Regular expressions that are compiled once each.
+pub struct Patterns {
+    all: Vec<Pattern> = []
+    index: std.SecureMap<Vec<u8>, u64>
+}
+
+pub fn Patterns.find(p: Patterns, text: [u8]) -> Option<u64> {
+    let i = p.index.index_of_slice_opt(text) ?? return .None
+    .Some(p.index.values_view()[i])
+}
+
+/// One config file, with those that it extends merged in.
+struct Layer {
+    /// A mapping from names to `false` or a mapping.
+    rules: u64
+    ignore: Option<PathSpec> = .None
+    yaml_files: Option<PathSpec> = .None
+    locale: Option<Vec<u8>> = .None
+    compat: Option<bool> = .None
+}
+
+struct Loader {
+    values: Values
+    encoding: Option<Encoding>
+    files: u64 = 0
+    patterns: Patterns
+    specs: Vec<PathSpec> = []
+}
+
+pub fn Config.load(move origin: Origin, encoding: Option<Encoding>, hash_key: std.crypto.SipKey)
+    -> Config needs { std.os.Libc } fails { FatalError } {
+    let index = std.SecureMap.with_key<Vec<u8>, u64>(hash_key)
+    let l = Loader { values: Values { hash_key }, encoding, patterns: Patterns { index } }
+    let layer = l.layer(origin)?
+    l.finish(layer)?
+}
+
+/// An error whose text goes after `invalid config: `.
+priv fn invalid(text: [u8]) -> FatalError {
+    let message = b"invalid config: ".to_vec()
+    message.push_bytes(text)
+    FatalError { message }
+}
+
+priv fn invalid_value() -> FatalError { invalid("a value is not valid") }
+
+/// Messages put a value between quotes.
+priv fn invalid_with(before: str, value: [u8]) -> FatalError { invalid(with_value(before, value, "")) }
+
+priv fn Loader.read(l: Loader, path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { FatalError } {
+    let data = read_file(path) catch { e => fail invalid(e.message) }
+    l.decode(data)?
+}
+
+priv fn Loader.decode(l: Loader, move data: Vec<u8>) -> Vec<u8> fails { FatalError } {
+    decode(data, l.encoding) catch { e => fail invalid("file is not valid ${e.encoding}") }
+}
+
+/// Reads a file that a config names.
+priv fn Loader.read_named(l: Loader, name: [u8]) -> Vec<u8> needs { std.os.Libc }
+    fails { FatalError } {
+    l.read(to_os(name) ?? fail invalid_value())?
+}
+
+priv fn Loader.read_base(l: Loader, name: [u8]) -> Vec<u8> needs { std.os.Libc }
+    fails { FatalError } {
+    match std.bytes.to_str(name) ?? "" {
+        // The encoding from the environment counts for these too.
+        "default" => l.decode(std.bytes.of_str(DEFAULT_CONFIG))?
+        "relaxed" => l.decode(std.bytes.of_str(RELAXED_CONFIG))?
+        _ => l.read_named(name)?
+    }
+}
+
+priv fn Loader.load_yaml(mut l: Loader, move text: Vec<u8>) -> u64 fails { FatalError } {
+    text.push(0)
+    load_values(text, mut l.values) catch {
+        LoadError.Syntax(e) => {
+            fail invalid("syntax error at ${e.line + 1}:${e.col + 1}: ${e.problem}")
+        }
+        LoadError.Forbidden(c) => {
+            let message = b"unacceptable character #x".to_vec()
+            message.push_hex(c.to_u64(), 4, .Lower)
+            fail invalid(message)
+        }
+        LoadError.NestedTooDeeply => fail invalid("nested too deeply")
+        LoadError.MergedTooDeeply => fail invalid("merged too deeply")
+        LoadError.InvalidValue => fail invalid_value()
+    }
+}
+
+/// The number of files is limited, so this can call itself.
+priv fn Loader.layer(mut l: Loader, move origin: Origin) -> Layer needs { std.os.Libc }
+    fails { FatalError } {
+    l.files += 1
+    if l.files > MAX_FILES { fail invalid("too many extends") }
+    let text = match move origin {
+        .Text(text) => text
+        .File(path) => l.read(path)?
+        .Base(name) => l.read_base(name)?
+    }
+    let conf = l.load_yaml(text)?
+    if !l.values.is_dict(conf) { fail invalid("not a mapping") }
+    let layer = l.parse(conf)?
+    l.validate(layer.rules)?
+    layer
+}
+
+priv fn Loader.parse(mut l: Loader, conf: u64) -> Layer needs { std.os.Libc } fails { FatalError } {
+    let rules = l.values.get(conf, b"rules") ?? l.values.add_dict()
+    if !l.values.is_dict(rules) { fail invalid("rules should be a mapping") }
+    l.replace_words(rules)
+    let layer = Layer { rules }
+
+    if l.values.get(conf, b"extends") is .Some(id) {
+        let .Some(name) = l.values.str(id) else { fail invalid("extends should be a string") }
+        let base = l.layer(.Base(name.to_vec()))?
+        l.extend(rules, base.rules)
+        layer = Layer { rules: base.rules, ignore: base.ignore, compat: base.compat }
+    }
+
+    let names = l.values.get(conf, b"ignore-from-file")
+    if l.values.get(conf, b"ignore") is .Some(patterns) {
+        if names.is_some() {
+            fail invalid("ignore and ignore-from-file keys cannot be used together")
+        }
+        layer.ignore = .Some(l.ignore_patterns(patterns)?)
+    } else if names is .Some(id) {
+        let message = "ignore-from-file should contain filename(s), either as a list or string"
+        layer.ignore = .Some(l.patterns_from_files(id, message)?)
+    }
+    if l.values.get(conf, b"yaml-files") is .Some(id) {
+        let .Some(patterns) = l.values.strings(id) else {
+            fail invalid("yaml-files should be a list of file patterns")
+        }
+        layer.yaml_files = .Some(path_spec(patterns)?)
+    }
+    if l.values.get(conf, b"locale") is .Some(id) {
+        let .Some(locale) = l.values.str(id) else { fail invalid("locale should be a string") }
+        layer.locale = .Some(locale.to_vec())
+    }
+    if l.values.get(conf, b"compat") is .Some(id) {
+        let .Bool(compat) = l.values.all[id] else { fail invalid("compat should be true or false") }
+        layer.compat = .Some(compat)
+    }
+    layer
+}
+
+/// Turns `enable` into an empty mapping, and `disable` into `false`.
+priv fn Loader.replace_words(mut l: Loader, rules: u64) {
+    let entries = l.values.entries(rules)
+    for i in 0..entries.len() {
+        let word = l.values.str(entries[i].value) ?? continue
+        let is_enable = std.bytes.eq(word, b"enable")
+        if !is_enable && !std.bytes.eq(word, b"disable") { continue }
+        let value = if is_enable { l.values.add_dict() } else { l.values.add(.Bool(false)) }
+        l.values.set_entry(rules, i, value)
+    }
+}
+
+/// Puts the rules into those of the base file.
+priv fn Loader.extend(mut l: Loader, rules: u64, base: u64) {
+    for entry in l.values.entries(rules) {
+        let base_value: Option<u64> = .None
+        if entry.key is .Some(name) { base_value = l.values.get(base, name) }
+        if base_value is .Some(old) && l.values.is_dict(old) && l.values.is_dict(entry.value) {
+            for option in l.values.entries(entry.value) {
+                l.values.set(old, option.key.clone(), option.value)
+            }
+        } else {
+            l.values.set(base, entry.key.clone(), entry.value)
+        }
+    }
+}
+
+priv fn path_spec(lines: [Vec<u8>]) -> PathSpec fails { FatalError } {
+    PathSpec.new(lines) catch { bad => fail invalid_with("invalid file pattern ", bad.line) }
+}
+
+/// `message` is for when the value isn't one or more names.
+priv fn Loader.patterns_from_files(l: Loader, id: u64, message: str) -> PathSpec
+    needs { std.os.Libc } fails { FatalError } {
+    let names: Vec<Vec<u8>> = if l.values.str(id) is .Some(name) {
+        [name.to_vec()]
+    } else {
+        l.values.strings(id) ?? fail invalid(message)
+    }
+    let lines: Vec<Vec<u8>> = []
+    for name in names {
+        let text = l.read_named(name)?
+        for line in split_lines(text) { lines.push(line.clone()) }
+    }
+    path_spec(lines)?
+}
+
+priv fn Loader.ignore_patterns(l: Loader, id: u64) -> PathSpec fails { FatalError } {
+    if l.values.str(id) is .Some(text) { return path_spec(split_lines(text))? }
+    let lines = l.values.strings(id) ?? fail invalid("ignore should contain file patterns")
+    path_spec(lines)?
+}
+
+// Rules
+
+priv fn Loader.validate(mut l: Loader, rules: u64) needs { std.os.Libc } fails { FatalError } {
+    let entries = l.values.entries(rules)
+    for entry in entries {
+        let .Some(name) = entry.key else { fail invalid("rule names should be strings") }
+        let .Some(rule) = rule_from_name(name) else { fail invalid_with("no such rule: ", name) }
+        if l.values.all[entry.value] is .Bool(false) { continue }
+        l.validate_rule(rule, entry.value)?
+    }
+    l.compile_patterns(rules, .QuotedStrings, "extra-required")?
+    l.compile_patterns(rules, .QuotedStrings, "extra-allowed")?
+    l.compile_patterns(rules, .KeyOrdering, "ignored-keys")?
+}
+
+pub fn rule_from_name(name: [u8]) -> Option<RuleId> {
+    RuleId.from_name(std.bytes.to_str(name) ?? return .None)
+}
+
+priv fn Loader.compile_patterns(mut l: Loader, rules: u64, rule: RuleId, option: str)
+    fails { FatalError } {
+    let conf = l.values.get(rules, rule.name()) ?? return
+    let id = l.values.get(conf, option) ?? return
+    for text in l.values.strings(id) ?? [] {
+        if l.patterns.find(text).is_some() { continue }
+        let pattern = Pattern.new(text, l.values.hash_key) catch {
+            _ => {
+                let what = "option \"${option}\" of \"${rule.name()}\""
+                fail invalid_with("${what}: unsupported regular expression ", text)
+            }
+        }
+        l.patterns.index.insert(text.clone(), l.patterns.all.len())
+        l.patterns.all.push(pattern)
+    }
+}
+
+/// Whether an option is there, and doesn't already have a `PathSpec`.
+priv fn Loader.new_option(l: Loader, conf: u64, name: str) -> Option<u64> {
+    let id = l.values.get(conf, name) ?? return .None
+    if l.values.all[id] is .Spec(_) { .None } else { .Some(id) }
+}
+
+priv fn Loader.validate_rule(mut l: Loader, rule: RuleId, conf: u64) needs { std.os.Libc }
+    fails { FatalError } {
+    if !l.values.is_dict(conf) {
+        let what = "should be either \"enable\", \"disable\" or a mapping"
+        fail invalid("rule \"${rule.name()}\": ${what}")
+    }
+    let entries = l.values.entries(conf)
+    if entries.any({ entry => entry.key.is_none() }) { fail invalid("option names should be strings") }
+
+    let ignore: Option<PathSpec> = .None
+    if l.new_option(conf, "ignore-from-file") is .Some(id) {
+        let message = "ignore-from-file should contain valid filename(s), either as a list or string"
+        ignore = .Some(l.patterns_from_files(id, message)?)
+    } else if l.new_option(conf, "ignore") is .Some(id) {
+        ignore = .Some(l.ignore_patterns(id)?)
+    }
+    if ignore is .Some(spec) {
+        l.specs.push(spec.clone())
+        l.set_option(conf, "ignore", .Spec(l.specs.len() - 1))
+    }
+
+    if l.values.get(conf, b"level") is .Some(id) {
+        let level = l.values.str(id) ?? b""
+        if !std.bytes.eq(level, b"error") && !std.bytes.eq(level, b"warning") {
+            fail invalid("level should be \"error\" or \"warning\"")
+        }
+    } else {
+        l.set_option(conf, "level", .Str(b"error".to_vec()))
+    }
+
+    for entry in entries {
+        let name = entry.key ?? []
+        match std.bytes.to_str(name) ?? "" {
+            "ignore" | "ignore-from-file" | "level" => continue
+            _ => {}
+        }
+        if wrong_option(rule, name, l.values.all[entry.value], l.values) is .Some(message) {
+            fail invalid(message)
+        }
+    }
+    for spec in rule.option_specs() {
+        if l.values.get(conf, spec.name).is_some() { continue }
+        let default = l.default_value(spec.default)
+        l.set_option(conf, spec.name, default)
+    }
+    if rule == .QuotedStrings { l.check_quoted_strings(conf)? }
+}
+
+priv fn Loader.default_value(mut l: Loader, value: DefaultValue) -> Data {
+    match value {
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(Wide.of(n))
+        .Text(text) => .Str(std.bytes.of_str(text))
+        .List(texts) => {
+            let ids: Vec<u64> = []
+            for text in texts { ids.push(l.values.add(.Str(std.bytes.of_str(text)))) }
+            .List(ids)
+        }
+    }
+}
+
+priv fn Loader.set_option(mut l: Loader, conf: u64, name: str, move data: Data) {
+    let value = l.values.add(data)
+    l.values.set(conf, .Some(std.bytes.of_str(name)), value)
+}
+
+priv fn Loader.check_quoted_strings(l: Loader, conf: u64) fails { FatalError } {
+    let id = l.values.get(conf, b"required") ?? return
+    let .Bool(required) = l.values.all[id] else { return }
+    for option in ["extra-allowed", "extra-required"] {
+        if !required && option == "extra-required" { continue }
+        let patterns = l.values.strings(l.values.get(conf, option) ?? continue) ?? []
+        if patterns.is_empty() { continue }
+        let both = "both \"required: ${required}\" and \"${option}\""
+        fail invalid("quoted-strings: cannot use ${both}")
+    }
+}
+
+/// Turns the values into what the linter uses.
+priv fn Loader.finish(move l: Loader, move layer: Layer) -> Config fails { FatalError } {
+    let hash_key = l.values.hash_key
+    let rules: Vec<Rule> = []
+    let has_ordering = false
+    let r = OptionReader { values: l.values, rule: 0, patterns: l.patterns }
+    for entry in r.values.entries(layer.rules) {
+        r.rule = entry.value
+        if !r.values.is_dict(entry.value) { continue }
+        let id = rule_from_name(entry.key ?? []) ?? continue
+        if id == .KeyOrdering { has_ordering = true }
+        rules.push(Rule { id, level: r.level(), options: r.read(id), ignore: r.ignore() })
+    }
+
+    if has_ordering && layer.locale is .Some(locale) {
+        if !std.bytes.eq(locale, b"C") && !std.bytes.eq(locale, b"POSIX") {
+            fail invalid_with("unsupported locale ", locale)
+        }
+    }
+    let default_files = [b"*.yaml".to_vec(), b"*.yml".to_vec(), b".yamllint".to_vec()]
+    Config {
+        rules
+        compat: layer.compat ?? false
+        hash_key
+        specs: l.specs
+        ignore: layer.ignore ?? PathSpec {}
+        yaml_files: layer.yaml_files ?? path_spec(default_files)?
+    }
+}

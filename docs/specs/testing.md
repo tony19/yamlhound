@@ -11,9 +11,11 @@ yamllint with behaviour sections 3 and 4. It is slow but short, easy to review, 
 | T2 | fixed vs the patched reference | Identical stdout and exit code |
 | T3 | patched reference vs the YAML test suite | Every valid document still rejected, and every invalid one newly accepted, is on a reviewed list |
 | T4 | policy 2 | No input that passes the syntax check in compat fails it in fixed, over all inputs including fuzz |
-| T5 | Rust vs Blood | Identical in both modes, on everything including fuzz |
+| T5 | Rust vs Blood | Identical stdout, stderr and exit code in both modes, on everything including fuzz |
 
 **Allowlist:** any other difference must be in a committed list with a test. New entries need the user's approval.
+Cases that use something the original lacks or that behaviour section 5 changes, such as `-j` or an unsupported regular
+expression, are marked as such instead. They must still equal the patched reference exactly.
 
 **Inputs:** yamllint's own test cases, the YAML test suite, both corpora, and mutated files from fixed seeds.
 

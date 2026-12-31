@@ -1,0 +1,185 @@
+/// Reads a config file into values, as `yaml.safe_load` does.
+///
+/// Python's objects can be shared: with an anchor and an alias, two rules can have the same options,
+/// and what is changed for one is changed for both. So values live in one list, and refer to each
+/// other by number.
+namespace yamlhound
+
+/// More collections than this inside each other are an error (D24).
+priv const MAX_NESTED: u64 = 491
+
+pub enum Data {
+    Null
+    Bool(bool)
+    Int(Wide)
+    Float(f64)
+    Str(Vec<u8>)
+    List(Vec<u64>)
+    /// The number of a `Dict`.
+    Dict(u64)
+    Set
+    /// Something that no option takes, such as a date.
+    Other
+    /// The number of a `PathSpec`. Put in by the config, not by the YAML.
+    Spec(u64)
+}
+
+pub struct Entry {
+    /// Keys that aren't strings are `None`, because having one is an error or makes no difference.
+    key: Option<Vec<u8>>
+    value: u64
+}
+
+/// A mapping, in insertion order.
+pub struct Dict {
+    entries: Vec<Entry>
+    priv index: std.SecureMap<Vec<u8>, u64>
+}
+
+pub fn Dict.new(hash_key: std.crypto.SipKey) -> Dict {
+    Dict { entries: [], index: std.SecureMap.with_key<Vec<u8>, u64>(hash_key) }
+}
+
+pub fn Dict.get(d: Dict, key: [u8]) -> Option<u64> {
+    let i = d.index.index_of_slice_opt(key) ?? return .None
+    .Some(d.entries[d.index.values_view()[i]].value)
+}
+
+pub fn Dict.set(mut d: Dict, move key: Option<Vec<u8>>, value: u64) {
+    let .Some(text) = key else {
+        d.entries.push(Entry { key: .None, value })
+        return
+    }
+    if d.index.index_of_slice_opt(text) is .Some(i) {
+        let place = d.index.values_view()[i]
+        d.entries[place].value = value
+        return
+    }
+    d.index.insert(text.clone(), d.entries.len())
+    d.entries.push(Entry { key: .Some(text), value })
+}
+
+pub struct Values {
+    all: Vec<Data> = []
+    dicts: Vec<Dict> = []
+    hash_key: std.crypto.SipKey
+}
+
+pub fn Values.add(mut v: Values, move data: Data) -> u64 {
+    v.all.push(data)
+    v.all.len() - 1
+}
+
+/// Adds an empty mapping.
+pub fn Values.add_dict(mut v: Values) -> u64 {
+    v.dicts.push(Dict.new(v.hash_key))
+    v.add(.Dict(v.dicts.len() - 1))
+}
+
+/// The number of the `Dict`, if it is a mapping.
+priv fn Values.dict(v: Values, id: u64) -> Option<u64> {
+    match v.all[id] {
+        .Dict(number) => .Some(number)
+        _ => .None
+    }
+}
+
+pub fn Values.is_dict(v: Values, id: u64) -> bool { v.dict(id).is_some() }
+
+/// A copy of the entries of a mapping. None for other values.
+pub fn Values.entries(v: Values, id: u64) -> Vec<Entry> {
+    if v.dict(id) is .Some(number) { v.dicts[number].entries.clone() } else { [] }
+}
+
+pub fn Values.get(v: Values, id: u64, key: [u8]) -> Option<u64> {
+    v.dicts[v.dict(id) ?? return .None].get(key)
+}
+
+/// Does nothing if the first value isn't a mapping.
+pub fn Values.set(mut v: Values, id: u64, move key: Option<Vec<u8>>, value: u64) {
+    if v.dict(id) is .Some(number) { v.dicts[number].set(key, value) }
+}
+
+/// Changes the value of one entry, by its place.
+pub fn Values.set_entry(mut v: Values, id: u64, place: u64, value: u64) {
+    if v.dict(id) is .Some(number) { v.dicts[number].entries[place].value = value }
+}
+
+pub fn Values.str(v: Values, id: u64) -> Option<[u8]> from { v } {
+    match v.all[id] {
+        .Str(text) => .Some(text[..])
+        _ => .None
+    }
+}
+
+/// The strings of a list. `None` if it isn't a list of only strings.
+pub fn Values.strings(v: Values, id: u64) -> Option<Vec<Vec<u8>>> {
+    match v.all[id] {
+        .List(items) => {
+            let strings: Vec<Vec<u8>> = []
+            for item in items { strings.push((v.str(item) ?? return .None).to_vec()) }
+            .Some(strings)
+        }
+        _ => .None
+    }
+}
+
+/// Why a config can't be read.
+pub enum LoadError {
+    Syntax(SyntaxError)
+    /// A character that YAML forbids.
+    Forbidden(u32)
+    NestedTooDeeply
+    MergedTooDeeply
+    InvalidValue
+}
+
+pub fn load_error(error: SyntaxError) -> LoadError {
+    if error.kind == .HugeNumber { .InvalidValue } else { .Syntax(error.clone()) }
+}
+
+pub fn problem_at(mark: Mark, move problem: str) -> LoadError {
+    .Syntax(SyntaxError.new(mark, problem))
+}
+
+/// The problem ends with a text from the file.
+pub fn problem_about(mark: Mark, problem: str, text: [u8]) -> LoadError {
+    let whole = problem.clone()
+    whole.push(repr(text).into_str_lossy())
+    .Syntax(SyntaxError.new(mark, whole))
+}
+
+/// Reads text that ends with a NUL. An empty text gives `Null`.
+pub fn load_values(bytes: [u8], mut values: Values) -> u64 fails { LoadError } {
+    let src = Source.new(bytes, true)
+    src.config = true
+    if first_forbidden(src.text(), false) is .Some(at) {
+        fail LoadError.Forbidden(char_at(bytes, at).code)
+    }
+    let scanned = scan(src)
+    check_nesting(scanned, values.hash_key)?
+    let composer = Composer {
+        parser: Parser.new(scanned, values.hash_key)
+        src
+        anchors: std.SecureMap.with_key<Vec<u8>, u64>(values.hash_key)
+    }
+    let .Some(root) = composer.single_document()? else { return values.add(.Null) }
+    let nodes = std.mem.take(mut composer.nodes)
+    construct(nodes, root, mut values)?
+}
+
+/// Syntax errors that come first are left for later.
+priv fn check_nesting(scanned: Scan, hash_key: std.crypto.SipKey) fails { LoadError } {
+    let parser = Parser.new(scanned, hash_key)
+    let depth: u64 = 0
+    while (parser.next_event() ?? return) is .Some(event) {
+        match event.kind {
+            .SequenceStart | .MappingStart => {
+                depth += 1
+                if depth > MAX_NESTED { fail LoadError.NestedTooDeeply }
+            }
+            .SequenceEnd | .MappingEnd => depth -= 1
+            _ => {}
+        }
+    }
+}

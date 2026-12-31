@@ -1,0 +1,72 @@
+/// `anchors`.
+namespace yamlhound
+
+@derive(Copy)
+pub struct Anchors {
+    forbid_undeclared: bool
+    forbid_duplicated: bool
+    forbid_unused: bool
+}
+
+@derive(Copy)
+struct Anchor {
+    place: Mark
+    used: bool
+}
+
+pub struct AnchorsState {
+    /// The anchors of the document, in the order in which their names first appeared.
+    priv known: std.SecureMap<Vec<u8>, Anchor>
+    priv hash_key: std.crypto.SipKey
+}
+
+pub fn AnchorsState.new(hash_key: std.crypto.SipKey) -> AnchorsState {
+    AnchorsState { known: std.SecureMap.with_key<Vec<u8>, Anchor>(hash_key), hash_key }
+}
+
+pub fn AnchorsState.check(mut s: AnchorsState, o: Anchors, v: View, mut report: Report) {
+    if !o.forbid_undeclared && !o.forbid_duplicated && !o.forbid_unused { return }
+    let token = v.token()
+    let starts_document = token.kind == .DocumentStart || token.kind == .DocumentEnd
+    if starts_document && !s.known.is_empty() {
+        // Not `clear()`: that takes time for all the space that was ever used.
+        s.known = std.SecureMap.with_key<Vec<u8>, Anchor>(s.hash_key)
+    }
+    let is_anchor = token.kind == .Anchor
+    let is_alias = token.kind == .Alias
+    let name = if is_anchor || is_alias { token.name(v.src.bytes) } else { v.src.bytes[..0] }
+    let found: Option<u64> = if name.is_empty() { .None } else { s.known.index_of_slice_opt(name) }
+
+    if o.forbid_undeclared && is_alias && found.is_none() {
+        report.add_about(token.start, "found undeclared alias ", name, "")
+    }
+    if o.forbid_duplicated && is_anchor && found.is_some() {
+        report.add_about(token.start, "found duplicated anchor ", name, "")
+    }
+    if o.forbid_unused {
+        match v.next_kind() {
+            // An alias that comes last isn't counted, as in yamllint.
+            .StreamEnd | .DocumentStart | .DocumentEnd => s.report_unused(mut report)
+            _ => {
+                if is_alias && found is .Some(index) {
+                    s.known.with_value_mut(index, { mut a => a.used = true })
+                }
+            }
+        }
+    }
+    if !is_anchor { return }
+    let anchor = Anchor { place: token.start, used: false }
+    if found is .Some(index) {
+        s.known.with_value_mut(index, { mut a => a = anchor })
+    } else {
+        s.known.insert(name.to_vec(), anchor)
+    }
+}
+
+priv fn AnchorsState.report_unused(s: AnchorsState, mut report: Report) {
+    let anchors = s.known.values_view()
+    for i in 0..anchors.len() {
+        if anchors[i].used { continue }
+        report.add_about(anchors[i].place, "found unused anchor ", s.known.keys_view()[i], "")
+    }
+}

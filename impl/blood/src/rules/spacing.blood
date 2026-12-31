@@ -1,0 +1,127 @@
+/// `braces`, `brackets`, `colons`, `commas` and `hyphens`.
+namespace yamlhound
+
+@derive(Copy)
+pub struct Colons {
+    max_before: Int
+    max_after: Int
+}
+
+pub fn Colons.check(o: Colons, v: View, mut report: Report) {
+    if v.token().kind == .Key && v.is_explicit_key() {
+        let after = Limit.at_most(o.max_after, "too many spaces after question mark")
+        check_spaces_after(v, after, mut report)
+    }
+    if v.token().kind != .Value { return }
+    // `*alias :` needs its space.
+    let follows_alias = v.prev() is .Some(prev) && prev.kind == .Alias
+        && distance(v.src, prev.end.at(), v.token().start.at()) == 1
+    if follows_alias { return }
+    let before = Limit.at_most(o.max_before, "too many spaces before colon")
+    check_spaces_before(v, before, mut report)
+    let after = Limit.at_most(o.max_after, "too many spaces after colon")
+    check_spaces_after(v, after, mut report)
+}
+
+pub struct Commas {
+    max_before: Int
+    min_after: Int
+    max_after: Int
+}
+
+pub fn Commas.check(o: Commas, v: View, mut report: Report) {
+    if v.token().kind != .FlowEntry { return }
+    let start = v.token().start
+    let too_many = "too many spaces before comma"
+    let is_on_next_line = v.prev() is .Some(prev) && prev.end.line < start.line
+    if is_on_next_line && !o.max_before.is_unset() {
+        report.add(start.line + 1, std.num.max(start.col, 1), too_many)
+    } else {
+        check_spaces_before(v, Limit.at_most(o.max_before, too_many), mut report)
+    }
+    let after = Limit {
+        min: o.min_after
+        max: o.max_after
+        too_few: "too few spaces after comma"
+        too_many: "too many spaces after comma"
+    }
+    check_spaces_after(v, after, mut report)
+}
+
+@derive(Copy)
+pub struct Hyphens { max_after: Int }
+
+pub fn Hyphens.check(o: Hyphens, v: View, mut report: Report) {
+    if v.token().kind != .BlockEntry { return }
+    check_spaces_after(v, Limit.at_most(o.max_after, "too many spaces after hyphen"), mut report)
+}
+
+@derive(Copy, Eq)
+pub enum Forbid { No, Yes, NonEmpty }
+
+/// The options of `braces` or `brackets`.
+pub struct Brackets {
+    forbid: Forbid
+    min: Int
+    max: Int
+    min_empty: Int
+    max_empty: Int
+}
+
+/// What differs between the two rules.
+pub struct BracketType {
+    priv start: Kind
+    priv end: Kind
+    priv forbidden: view str
+    priv too_few: view str
+    priv too_many: view str
+    priv too_few_empty: view str
+    priv too_many_empty: view str
+}
+
+pub fn braces() -> BracketType {
+    BracketType {
+        start: .FlowMappingStart
+        end: .FlowMappingEnd
+        forbidden: "forbidden flow mapping"
+        too_few: "too few spaces inside braces"
+        too_many: "too many spaces inside braces"
+        too_few_empty: "too few spaces inside empty braces"
+        too_many_empty: "too many spaces inside empty braces"
+    }
+}
+
+pub fn brackets() -> BracketType {
+    BracketType {
+        start: .FlowSequenceStart
+        end: .FlowSequenceEnd
+        forbidden: "forbidden flow sequence"
+        too_few: "too few spaces inside brackets"
+        too_many: "too many spaces inside brackets"
+        too_few_empty: "too few spaces inside empty brackets"
+        too_many_empty: "too many spaces inside empty brackets"
+    }
+}
+
+pub fn Brackets.check(o: Brackets, of: BracketType, v: View, mut report: Report) {
+    let limit = Limit { min: o.min, max: o.max, too_few: of.too_few, too_many: of.too_many }
+    if v.token().kind == of.end && v.prev_kind() != of.start {
+        check_spaces_before(v, limit, mut report)
+    }
+    if v.token().kind != of.start { return }
+
+    let is_empty = v.next_kind() == of.end
+    if o.forbid == .Yes || o.forbid == .NonEmpty && !is_empty {
+        report.add(v.token().start.line + 1, v.token().end.col + 1, of.forbidden)
+    } else if is_empty {
+        let empty_limit = Limit {
+            min: if o.min_empty.is_unset() { o.min } else { o.min_empty }
+            max: if o.max_empty.is_unset() { o.max } else { o.max_empty }
+            too_few: of.too_few_empty
+            too_many: of.too_many_empty
+        }
+        check_spaces_after(v, empty_limit, mut report)
+    } else {
+        check_spaces_after(v, limit, mut report)
+    }
+}

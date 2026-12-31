@@ -1,0 +1,45 @@
+/// Lints files from memory again and again, to compare the ports without the cost of starting and of
+/// reading files.
+///
+///     blood build yamlhound.inprocess.main --opt 3 --lto full -o inprocess
+///     inprocess ROUNDS OPTION... FOLDER...
+///
+/// The options are those of the program. Prints one line for each round after the first: time, CPU
+/// time, instructions, and allocations with their bytes.
+namespace yamlhound.inprocess
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let words: Vec<Vec<u8>> = []
+        for arg in std.os.args_bytes() { words.push(arg.view_of().to_vec()) }
+        if words.is_empty() { return 2 }
+        let rounds = std.text.parse_u64(words[0].to_str() ?? "") ?? return 2
+        let .Some(bench) = yamlhound.Bench.load(words[1..]) else { return 2 }
+        run(bench, rounds)
+    }
+    0
+}
+
+priv fn run(bench: yamlhound.Bench, rounds: u64) needs { std.os.Libc } {
+    let out = "${bench.file_count()} files, ${bench.byte_count()} bytes\n"
+    out.push("output  wall_ms   cpu_ms  instructions  allocations  allocated_bytes\n")
+    let _ = bench.lint_all()
+    let hardware = std.perf.HwCounters.open()
+    for _ in 0..rounds {
+        let start = std.perf.now_ns()
+        let cpu = std.sys.telemetry_sample_host().proc_cpu_ns
+        let instructions = hardware.read().instructions ?? 0
+        let (allocations, bytes) = (std.perf.heap_allocs(), std.perf.heap_bytes())
+        let length = bench.lint_all()
+        allocations = std.perf.heap_allocs() - allocations
+        bytes = std.perf.heap_bytes() - bytes
+        instructions = (hardware.read().instructions ?? 0) - instructions
+        cpu = std.sys.telemetry_sample_host().proc_cpu_ns - cpu
+        let wall = std.perf.now_ns() - start
+        out.push("${length}  ${ms(wall)}  ${ms(cpu)}  ${instructions}  ${allocations}  ${bytes}\n")
+    }
+    hardware.close()
+    yamlhound.write_all(1, std.bytes.of_str(out)) ?? ()
+}
+
+priv fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1e6, 3) }

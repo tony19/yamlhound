@@ -1,0 +1,83 @@
+namespace yamlhound
+
+pub const TEST_KEY: [u8; 16] = [7; 16]
+
+/// The syntax error as `line:column problem`, counted from 1, or nothing.
+priv fn syntax_check(text: str, compat: bool) -> str {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0)
+    let scanned = scan(Source.new(bytes, compat))
+    let p = Parser.new(scanned, std.crypto.SipKey.from_bytes(TEST_KEY))
+    let .Some(e) = p.check() else { return "" }
+    "${e.line + 1}:${e.col + 1} ${e.problem}"
+}
+
+test "accepted in fixed mode only" {
+    let only_fixed = [
+        "key:\tv" // F1
+        "a: b\t# note"
+        "a: |\t\n  x" // F3
+        "[http://x/?a=1]" // F5
+        "[::1]" // F6
+        "&a.b x" // F7
+        "[!!str]" // F8
+        "[!a,!b]"
+        "!a#b x" // F9
+        "a: 1\n...\nb: 2" // F11
+        "{a\n  b: c}" // F12
+        "--- |\nfoo" // F13
+        "%A.B\n---" // F15
+        "{${std.text.repeat("a", 1025)}: b}"
+    ]
+    for text in only_fixed {
+        assert syntax_check(text, true) != ""
+        assert syntax_check(text, false) == ""
+    }
+    assert syntax_check("a\n---\n\u{feff}# x\n--- b", false) == "" // F10
+    assert syntax_check("...", false) == ""
+}
+
+test "accepted in both modes" {
+    let texts = [
+        ""
+        "a: 1\nb:\n- x\n- y: z\n  w: |\n    text\nc: {d: e, f, ? g : h}"
+        "%YAML 1.1\n%TAG !e! tag:x,2000:\n---\n!e!a b\n...\n--- c"
+        "{\"a\":1}"
+        "[?]"
+        "*a : b"
+        "!If[x, y] z"
+        "? a\n: b"
+        "'it''s' : \"\\u00e9\\\n  x\""
+    ]
+    for text in texts {
+        assert syntax_check(text, true) == ""
+        assert syntax_check(text, false) == ""
+    }
+}
+
+test "syntax errors" {
+    assert syntax_check("a: b: c", true) == "1:5 mapping values are not allowed here"
+    assert syntax_check("- a\n b: c", true) == "2:3 mapping values are not allowed here"
+    let tab = "found character '\\t' that cannot start any token"
+    assert syntax_check("a: 1\n\tb: 2", true) == "2:1 $tab"
+    assert syntax_check("|\n a\n\u{feff}\t", false) == "3:1 $tab"
+    assert syntax_check("a: 'b", true) == "1:6 found unexpected end of stream"
+    assert syntax_check("[a", true) == "1:3 expected ',' or ']', but got '<stream end>'"
+    assert syntax_check("a: ]", true) == "1:4 expected the node content, but found ']'"
+    assert syntax_check("a: @b", true) == "1:4 found character '@' that cannot start any token"
+    assert syntax_check("\"\\q\"", true) == "1:3 found unknown escape character 'q'"
+    assert syntax_check("!x!y z", true) == "1:1 found undefined tag handle '!x!'"
+    assert syntax_check("a: 1\nb", true) == "2:2 could not find expected ':'"
+    for text in ["a: 1\n\tb: 2", "-\t- a", "a: b: c", "{a: b", "a:\n\t- b"] {
+        assert syntax_check(text, false) != ""
+    }
+}
+
+test "deep nesting" {
+    for text in ["[", "{a: ", "- ", "? "] {
+        for compat in [true, false] {
+            // Whether it passes doesn't matter, only that it ends.
+            assert syntax_check(std.text.repeat(text, 20_000), compat).len() < 200
+        }
+    }
+}

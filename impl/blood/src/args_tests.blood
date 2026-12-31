@@ -1,0 +1,67 @@
+namespace yamlhound
+
+/// Arguments are separated by `|`.
+priv fn parse_line(line: str) -> Args fails { Exit } {
+    let args: Vec<Vec<u8>> = []
+    for arg in line.split("|") { args.push(std.bytes.of_str(arg)) }
+    parse_args(args)?
+}
+
+priv fn usage_error(line: str) -> str {
+    let _ = parse_line(line) catch {
+        Exit.Usage(text) => return std.bytes.to_str(text) ?? "?"
+        Exit.Help | Exit.Version => return "exit"
+    }
+    "accepted"
+}
+
+/// Whether these are the file names.
+priv fn has_files(args: Args, names: [str]) -> bool {
+    if args.files.len() != names.len() { return false }
+    for i in 0..names.len() {
+        if !std.bytes.eq(args.files[i], names[i]) { return false }
+    }
+    true
+}
+
+test "accepted arguments" {
+    let args = parse_line("-sfparsable|--no|a|b")?
+    assert args.strict && args.no_warnings && args.format == .Some(.Parsable)
+    assert has_files(args, ["a", "b"])
+    let args = parse_line("-c=x|--com|--no-c|-j|4|--|-s|--")?
+    assert std.bytes.eq(args.config_file ?? [], b"x")
+    assert args.compat == .Some(false) && args.jobs == 4
+    assert has_files(args, ["-s", "--"])
+    assert has_files(parse_line("-5|-a b")?, ["-5", "-a b"])
+    assert parse_line("-|-d|")?.stdin
+    assert (try parse_line("-sh|--bad")) is .Err(.Help)
+    assert (try parse_line("--bad|--vers")) is .Err(.Version)
+    let digits = std.text.repeat("9", 50)
+    assert parse_line("-j${digits}|a")?.jobs == std.u64.MAX
+    assert parse_line("-j18446744073709551614|a")?.jobs == std.u64.MAX - 1
+    assert parse_line("-j18446744073709551616|a")?.jobs == std.u64.MAX
+}
+
+test "refused arguments" {
+    let formats = "(choose from 'parsable', 'standard', 'colored', 'github', 'auto')"
+    for (line, error) in [
+        ("-s", "one of the arguments FILE_OR_DIR - is required"),
+        ("--", "one of the arguments FILE_OR_DIR - is required"),
+        ("a|-", "argument -: not allowed with argument FILE_OR_DIR"),
+        ("-|a", "argument FILE_OR_DIR: not allowed with argument -"),
+        ("-cx|-dy|a",
+            "argument -d/--config-data: not allowed with argument -c/--config-file"),
+        ("a|-c", "argument -c/--config-file: expected one argument"),
+        ("-c|-s|a", "argument -c/--config-file: expected one argument"),
+        ("-s=x|a", "argument -s/--strict: ignored explicit argument 'x'"),
+        ("-s-|a", "argument -s/--strict: ignored explicit argument '-'"),
+        ("-s-x|a", "argument -s/--strict: ignored explicit argument '-x'"),
+        ("--strict=|a", "argument -s/--strict: ignored explicit argument ''"),
+        ("-fx|a", "argument -f/--format: invalid choice: 'x' ${formats}"),
+        ("-j0|a", "argument -j: expected a whole number above 0"),
+        ("a|-s|b|--x|-sy", "unrecognized arguments: b --x -y"),
+        ("--co|x", "ambiguous option: --co could match --config-file, --config-data"),
+    ] {
+        std.test.assert_eq_str(line, usage_error(line), error)
+    }
+}

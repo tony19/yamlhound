@@ -1,0 +1,98 @@
+namespace yamlhound
+
+priv fn repr_str(text: str) -> str { repr(text).to_str() ?? "?" }
+
+test "repr is like Python's" {
+    assert repr_str("a") == "'a'"
+    assert repr_str("it's") == "\"it's\""
+    assert repr_str("'\"") == "'\\'\"'"
+    assert repr_str("\\\n\r\t\0\x7f") == "'\\\\\\n\\r\\t\\x00\\x7f'"
+    assert repr_str("é\u{85}\u{2028}\u{feff}") == "'é\\x85\\u2028\\ufeff'"
+    assert repr_str("😀\u{e0001}") == "'😀\\U000e0001'"
+    let lone: Vec<u8> = []
+    push_char(mut lone, 0xd800)
+    assert repr_str("a") != "" && std.bytes.eq(repr(lone), b"'\\ud800'")
+}
+
+test "surrogates in output" {
+    let text = b"a".to_vec()
+    push_char(mut text, 0xdc80)
+    push_char(mut text, 0xd800)
+    text.push_bytes(b"\xed\x9f\xbfb")
+    let out: Vec<u8> = []
+    push_output(mut out, text)
+    assert std.bytes.eq(out, b"a\x80\\ud800\xed\x9f\xbfb")
+    out.clear()
+    push_message(mut out, text)
+    assert std.bytes.eq(out, b"a\\udc80\\ud800\xed\x9f\xbfb")
+}
+
+test "paths go to text and back" {
+    let path = b"a\xff\xed\xa0\x80\xc3\xa9"
+    let text = from_os(path)
+    assert char_count(text) == 6
+    let back = to_os(text) ?? []
+    assert std.bytes.eq(back, path)
+    assert to_os(b"a\x00").is_none() && to_os(b"\xed\xa0\x80").is_none()
+}
+
+test "splits lines like Python" {
+    let joined: Vec<u8> = []
+    for line in split_lines("a\r\nb\rc\n\nd\x0be\x1cf\u{85}g\u{2028}h") {
+        joined.push_bytes(line)
+        joined.push('|')
+    }
+    assert std.bytes.eq(joined, b"a|b|c||d|e|f|g|h|")
+    assert split_lines(b"").is_empty() && split_lines(b"a\n").len() == 1
+}
+
+test "trims Unicode space" {
+    assert std.bytes.eq(trim_end("a\u{3000}\x1f "), b"a")
+    assert std.bytes.eq(trim_end("é"), "é")
+    assert std.bytes.eq(trim_start("\u{a0} a "), b"a ")
+    assert trim_end(b" \n").is_empty() && trim_start(b" \n").is_empty()
+}
+
+test "forbidden characters" {
+    assert first_forbidden("a\t\n\r\u{85}\u{a0}\u{fffd}😀", false).is_none()
+    assert first_forbidden("é\x07", true) is .Some(2)
+    assert first_forbidden("a\u{80}", false) is .Some(1)
+    assert first_forbidden("a\u{80}\x7f", true).is_none()
+    assert first_forbidden(b"\xef\xbf\xbe", true) is .Some(0)
+    assert first_forbidden(b"\xed\xb3\xbf", false) is .Some(0)
+}
+
+test "character offsets" {
+    assert char_offset("aéb", 2) == 3 && char_offset("aéb", 3) == 4 && char_offset("aéb", 9) == 4
+}
+
+/// Whether the set has exactly these bytes.
+priv fn is_set(set: ByteSet, bytes: [u8]) -> bool {
+    for b in 0..256 {
+        let is_found = find_any([b.to_u8()], 0, set) == 0
+        if is_found != bytes.any({ x => x == b.to_u8() }) { return false }
+    }
+    true
+}
+
+test "byte sets" {
+    let forbidden: Vec<u8> = [0x7f, 0xc2, 0xed, 0xef]
+    for b in 0..32 { if b != '\t' && b != '\n' && b != '\r' { forbidden.push(b.to_u8()) } }
+    assert is_set(MAYBE_FORBIDDEN, forbidden)
+}
+
+/// Whether the set has these bytes, NUL and all that aren't ASCII.
+priv fn is_stops(set: ByteSet, stops: [u8]) -> bool {
+    let bytes = stops.to_vec()
+    bytes.push(0)
+    for b in 128..256 { bytes.push(b.to_u8()) }
+    is_set(set, bytes)
+}
+
+test "stops" {
+    assert is_stops(LINE_ENDS, b"\r\n")
+    assert is_stops(SINGLE_QUOTED_STOPS, b"\r\n'")
+    assert is_stops(DOUBLE_QUOTED_STOPS, b"\r\n\"\\")
+    assert is_stops(PLAIN_STOPS, b"\r\n \t:#")
+    assert is_stops(FLOW_PLAIN_STOPS, b"\r\n \t:#,[]{}?")
+}

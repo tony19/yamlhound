@@ -1,0 +1,7 @@
+# Reports little on both corpora, so that printing doesn't dominate the time.
+extends: default
+rules:
+  line-length: {max: 1000}
+  indentation: {indent-sequences: whatever}
+  document-start: disable
+  braces: {max-spaces-inside: 1}

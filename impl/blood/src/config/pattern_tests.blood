@@ -1,0 +1,98 @@
+namespace yamlhound
+
+priv fn finds(pattern: str, value: [u8]) -> bool fails { Unsupported } {
+    Pattern.new(std.bytes.of_str(pattern), hash_key())?.is_match(value)
+}
+
+/// Checks a pattern against texts that it must match, and texts that it must not.
+priv fn check_pattern(pattern: str, yes: [str], no: [str]) needs { std.test.Asserts }
+    fails { Unsupported } {
+    for value in yes {
+        std.test.assert_msg(finds(pattern, value)?, "${pattern} matches ${value}")
+    }
+    for value in no {
+        std.test.assert_msg(!finds(pattern, value)?, "${pattern} doesn't match ${value}")
+    }
+}
+
+test "patterns mean what they do in Python" {
+    check_pattern("a|", ["", "b"], [])?
+    check_pattern("^b", ["b", "bc"], ["ab", "a\nb"])?
+    check_pattern("b$", ["b", "ab\n"], ["b\n\n", "b\nc"])?
+    check_pattern("^$", ["", "\n"], ["\n\n", "a"])?
+    check_pattern("$\n", ["\n", "a\n"], ["a", "\na"])?
+    check_pattern("a.c", ["abc", "aéc", "a\rc"], ["ac", "a\nc"])?
+    check_pattern("a[^b]$", ["a\n", "a\n\n", "ac"], ["ab", "a"])?
+    check_pattern("\\bé\\b", ["é", "a é.", "é\u{301}", "é\n"], ["éa", "_é"])?
+    check_pattern("^\\bw+\\b$", ["w", "ww", "www\n"], ["-", "", "w w"])?
+    check_pattern("ww\\b", ["ww"], ["aw", "awa", "w"])?
+    check_pattern("\\b-\\b", ["a-b"], ["-", "--", "a-", "-a"])?
+    check_pattern("^\\w$", ["a", "_", "٣", "½"], ["-", "\u{301}"])?
+    check_pattern("[]-]", ["]", "-"], ["["])?
+    check_pattern("[^]a]", ["b"], ["]", "a", "]a"])?
+    check_pattern("[a&&b]", ["&", "a"], ["c"])?
+    check_pattern("[\\x5d-\\x5f]", ["]", "^", "_"], ["\\"])?
+    check_pattern("(?:ab)+?c", ["ababc"], ["bc"])?
+    check_pattern("[^\\s\\S]", [], ["", "a", "\n"])?
+}
+
+test "repetition and braces" {
+    check_pattern("^a{2}$", ["aa"], ["a", "aaa", "a{2}"])?
+    check_pattern("^a{,2}$", ["", "aa"], ["aaa"])?
+    check_pattern("^{{", ["{{ x }}"], ["{", "a{{"])?
+    check_pattern("a{x}|{}|b{", ["a{x}", "{}", "b{"], ["a", "b"])?
+}
+
+test "repeats inside each other" {
+    check_pattern("^(a{2,})?$", ["", "aa", "aaa"], ["a"])?
+    check_pattern("^(a{2,}){,3}$", ["", "aa", "aaa"], ["a"])?
+    check_pattern("^((a+){2})+$", ["aa", "aaa"], ["", "a"])?
+    check_pattern("^(a{2,}){2,3}$", ["aaaa", "aaaaa"], ["aa", "aaa"])?
+    check_pattern("^(a{1,2}){3,}$", ["aaa", "aaaa"], ["", "aa"])?
+    check_pattern("^(a{2}){1,}$", ["aa", "aaaa"], ["", "a", "aaa"])?
+    check_pattern("^(a{2,3})*$", ["", "aa", "aaaaa"], ["a"])?
+    check_pattern("^(a?){3,}$", ["", "a", "aaaa"], ["b"])?
+    check_pattern("^((a|)b?)+c$", ["c", "abbac"], ["", "ab"])?
+    check_pattern("^((a+){0})+$", [""], ["a"])?
+    check_pattern("^(a|(b|c)|(d))$", ["a", "b", "c", "d"], ["", "ab"])?
+    check_pattern("^((^a)+)*$", ["", "a"], ["aa"])?
+    check_pattern("^((a\\b)+)+$", ["a"], ["", "aa"])?
+    let pluses = "${std.text.repeat("(", 49)}a${std.text.repeat(")+", 49)}"
+    let a = std.text.repeat("a", 999)
+    check_pattern("^(${pluses}){1000}$", ["${a}a", "${a}aa"], [a])?
+}
+
+test "long patterns" {
+    let different: str = ""
+    for i in 0..16_384u32 { different.push(std.text.from_scalar(0x4e00 + i)) }
+    assert finds(different, different)? && !finds(different, "a")?
+    assert (try finds("${different}a", "a")).is_err()
+    let long = std.text.repeat("ab", 300_000)
+    assert !finds(long, "abab")? && !finds("${long}[^a]", "abab")?
+}
+
+test "surrogates in patterns" {
+    for code in [0xd7ffu32, 0xd800, 0xd83f, 0xd840, 0xdfff, 0xe000] {
+        let value: Vec<u8> = []
+        push_char(mut value, code)
+        let is_in_range = code >= 0xd800 && code < 0xd840
+        assert finds("^[\\ud800-\\ud83f]$", value)? == is_in_range
+        assert finds("\\b|^[\\ud800-\\ud83f]$", value)? == is_in_range
+        assert finds("^.$", value)? && finds("^\\W$", value)?
+    }
+}
+
+test "unsupported patterns" {
+    let deep = std.text.repeat("(", 51)
+    deep.push(std.text.repeat(")", 51))
+    let refused = [
+        "*", "a**", "a*+", "a{2}{3}", "^*", "\\b?", "$+", "(", ")", "(?i)a", "(?=a)", "[a", "[z-a]",
+        "[\\d-a]", "[\\b]", "\\Z", "\\B", "\\0", "\\1", "\\x4", "\\N{DASH}", "\\", "\\é", "a{2,1}",
+        "a{1001}", "(a{40}){40}", "\\w{600}\\w{600}", "a{600}|b{600}", "a{1000}(b{2})?",
+        "(a{10}b{11}){50}", "(a{501}){2}", "a{99999}", "(a|*)", deep,
+    ]
+    for pattern in refused {
+        let result = try Pattern.new(std.bytes.of_str(pattern), hash_key())
+        std.test.assert_msg(result.is_err(), "${pattern} is refused")
+    }
+}

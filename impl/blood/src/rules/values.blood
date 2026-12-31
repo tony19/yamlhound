@@ -1,0 +1,146 @@
+/// `float-values`, `octal-values` and `truthy`.
+namespace yamlhound
+
+@derive(Copy)
+pub struct FloatValues {
+    require_numeral_before_decimal: bool
+    forbid_scientific_notation: bool
+    forbid_nan: bool
+    forbid_inf: bool
+}
+
+pub fn FloatValues.check(o: FloatValues, v: View, mut report: Report) {
+    if !v.is_untagged_plain() { return }
+    let scratch: Vec<u8> = []
+    let value = scalar_value(v.token(), v.src, mut scratch)
+    let start = v.token().start
+    if o.forbid_nan && is_not_a_number(value) {
+        report.add_about(start, "forbidden not a number value ", value, "")
+    }
+    if o.forbid_inf && is_infinite(strip_sign(value)) {
+        report.add_about(start, "forbidden infinite value ", value, "")
+    }
+    if o.forbid_scientific_notation && is_scientific(value) {
+        report.add_about(start, "forbidden scientific notation ", value, "")
+    }
+    if o.require_numeral_before_decimal && lacks_numeral(value) {
+        report.add_about(start, "forbidden decimal missing 0 prefix ", value, "")
+    }
+}
+
+/// How long the number before the `e` is.
+priv fn exponent_start(text: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < text.len() && text[at] != 'e' && text[at] != 'E' { at += 1 }
+    at
+}
+
+/// At the end, or before a well-formed exponent.
+priv fn has_good_exponent(text: [u8], at: u64) -> bool {
+    if at == text.len() { return true }
+    let digits = strip_sign(text[at + 1..])
+    !digits.is_empty() && is_all_digits(digits)
+}
+
+/// Whether the text is `.5`, with or without an exponent.
+priv fn lacks_numeral(value: [u8]) -> bool {
+    let text = strip_sign(value)
+    let end = exponent_start(text)
+    end > 1 && text[0] == '.' && is_all_digits(text[1..end]) && has_good_exponent(text, end)
+}
+
+priv fn is_scientific(value: [u8]) -> bool {
+    let text = strip_sign(value)
+    let end = exponent_start(text)
+    if end == text.len() || !has_good_exponent(text, end) { return false }
+    let number = text[..end]
+    let whole = count_digits(number)
+    if whole == number.len() { return whole > 0 }
+    let fraction = number[whole + 1..]
+    number[whole] == '.' && is_all_digits(fraction) && number.len() > 1
+}
+
+@derive(Copy)
+pub struct OctalValues {
+    forbid_implicit: bool
+    forbid_explicit: bool
+}
+
+pub fn OctalValues.check(o: OctalValues, v: View, mut report: Report) {
+    if !v.is_untagged_plain() { return }
+    let scratch: Vec<u8> = []
+    let value = scalar_value(v.token(), v.src, mut scratch)
+    if value.len() < 2 || value[0] != '0' { return }
+    let text = if value[1] == 'o' {
+        if !o.forbid_explicit || value.len() == 2 || !is_all_octal(value[2..]) { return }
+        "forbidden explicit octal value "
+    } else {
+        if !o.forbid_implicit || !is_all_octal(value[1..]) { return }
+        "forbidden implicit octal value "
+    }
+    let place = Mark { line: v.token().start.line, col: v.token().end.col }
+    report.add_about(place, text, value, "")
+}
+
+priv fn is_all_octal(digits: [u8]) -> bool { digits.all { b => b >= '0' && b <= '7' } }
+
+/// YAML 1.2 only has the last six.
+pub const TRUTHY: [str; 18] = [
+    "YES", "Yes", "yes", "NO", "No", "no", "ON", "On", "on", "OFF", "Off", "off", "TRUE", "True",
+    "true", "FALSE", "False", "false",
+]
+
+/// Whether one of them starts like this. Most values are ruled out by that.
+priv fn may_be_truthy(first: u8) -> bool {
+    match first {
+        'Y' | 'y' | 'N' | 'n' | 'O' | 'o' | 'T' | 't' | 'F' | 'f' => true
+        _ => false
+    }
+}
+
+pub struct Truthy {
+    /// Sorted.
+    allowed_values: Vec<Vec<u8>>
+    check_keys: bool
+}
+
+@derive(Copy)
+pub struct TruthyState {
+    priv is_1_2: bool = false
+    /// The version that counts until the next `...`: the one that applied to the first plain scalar.
+    priv fixed_is_1_2: Option<bool> = .None
+}
+
+pub fn TruthyState.check(mut s: TruthyState, o: Truthy, v: View, mut report: Report) {
+    let token = v.token()
+    if token.kind == .DocumentEnd {
+        s = TruthyState {}
+    } else if token.style == .YamlDirective {
+        let (major, minor) = yaml_version(token, v.src.bytes)
+        s.is_1_2 = std.bytes.eq(major, b"1") && std.bytes.eq(minor, b"2")
+    }
+    if !o.check_keys && v.prev_kind() == .Key || !v.is_untagged_plain() { return }
+    let is_1_2 = s.fixed_is_1_2 ?? s.is_1_2
+    s.fixed_is_1_2 = .Some(is_1_2)
+
+    // Text on several lines has spaces or line breaks, so it is never one of these words.
+    let value = v.src.bytes[token.start.at()..token.end.at()]
+    if value.len() < 2 || value.len() > 5 || !may_be_truthy(value[0]) { return }
+    let first: u64 = if is_1_2 { 12 } else { 0 }
+    if !TRUTHY[first..].any({ word => std.bytes.eq(word, value) }) { return }
+    if o.allowed_values.any({ allowed => std.bytes.eq(allowed, value) }) { return }
+    report.texts.push_str("truthy value should be one of [")
+    for i in 0..o.allowed_values.len() {
+        if i > 0 { report.texts.push_str(", ") }
+        report.texts.push_bytes(o.allowed_values[i])
+    }
+    report.texts.push(']')
+    report.finish_at(token.start)
+}
+
+test "float formats" {
+    for text in [".5", "-.5e3", "+.5E-3"] { assert lacks_numeral(text) }
+    for text in ["0.5", ".", ".e3", ".5e", "--.5", ".5e+-3", ".5.5"] { assert !lacks_numeral(text) }
+    for text in ["1e5", "-1.e+5", ".5E-3", "1.5e10"] { assert is_scientific(text) }
+    for text in ["1.5", ".e5", "e5", "1e", "1e5e5", "1e1.5", "+-1e5"] { assert !is_scientific(text) }
+}

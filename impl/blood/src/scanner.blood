@@ -1,0 +1,1183 @@
+/// PyYAML's scanner: turns text into tokens. In fixed mode (`compat` is false) it has the changes F1
+/// to F15 of docs/specs/behaviour.md, section 3. D numbers refer to reference/DECISIONS.md.
+///
+/// The whole text is scanned at once, and the syntax check and the linter both read the tokens. PyYAML
+/// scans them when they are needed, and holds back a possible key until it is known whether a `:`
+/// follows. So an error hides the tokens that would have been held back at that point.
+namespace yamlhound
+
+pub struct SyntaxError {
+    /// Both count from 0.
+    line: u32
+    col: u32
+    problem: str
+    kind: ErrorKind = .Syntax
+}
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    Syntax
+    /// A character that is only allowed in quotes. The file gets no other checks.
+    Forbidden
+    /// A `%YAML` number that Python refuses to read, in a config file (D23).
+    HugeNumber
+}
+
+pub fn SyntaxError.new(mark: Mark, move problem: str) -> SyntaxError {
+    SyntaxError { line: mark.line, col: mark.col, problem }
+}
+
+/// Python's limit for reading a number.
+pub const MAX_DIGITS: u64 = 4300
+
+/// The longest a key can be on one line, in code points.
+priv const MAX_KEY_LENGTH: u32 = 1024
+
+priv const NOT_WORD: str = "expected alphabetic or numeric character, but found "
+
+/// Where a key may have started, for which no `:` has been found yet.
+@derive(Copy)
+struct PossibleKey {
+    level: i64
+    /// Where its `Key` token goes. A long key has a `MaybeKey` there already.
+    token: u64
+    required: bool
+    mark: Mark
+    marks_before: u32
+}
+
+/// Possible keys, at most one for each flow level, outermost first. That is also the order of their
+/// positions, so the ones that become too old are always at the front.
+struct PossibleKeys {
+    priv keys: Vec<PossibleKey> = []
+    /// How many keys at the front of `keys` don't count any more.
+    priv dropped: u64 = 0
+}
+
+@inline
+priv fn PossibleKeys.is_empty(k: PossibleKeys) -> bool { k.keys.is_empty() }
+
+/// Where the token of the first key goes.
+@inline
+priv fn PossibleKeys.first_token(k: PossibleKeys) -> u64 {
+    if k.keys.is_empty() { std.u64.MAX } else { k.keys[k.dropped].token }
+}
+
+@inline
+priv fn PossibleKeys.is_at_level(k: PossibleKeys, level: i64) -> bool {
+    !k.keys.is_empty() && k.keys[k.keys.len() - 1].level == level
+}
+
+priv fn PossibleKeys.drop_first(mut k: PossibleKeys) {
+    k.dropped += 1
+    k.forget_dropped()
+}
+
+priv fn PossibleKeys.drop_last(mut k: PossibleKeys) {
+    k.keys.truncate(k.keys.len() - 1)
+    k.forget_dropped()
+}
+
+@inline
+priv fn PossibleKeys.forget_dropped(mut k: PossibleKeys) {
+    if k.dropped < k.keys.len() { return }
+    k.keys.clear()
+    k.dropped = 0
+}
+
+/// Answer of `bom_before_edge` for a run of lines.
+@derive(Copy)
+struct Edge {
+    start: u64 = 0
+    end: u64 = 0
+    answer: bool = false
+}
+
+/// All tokens of a text, or those before the first error.
+pub struct Scan {
+    src: Source
+    tokens: Vec<Token>
+    error: Option<SyntaxError> = .None
+}
+
+pub fn scan(src: Source) -> Scan from { src } {
+    let s = Scanner.new(src)
+    let error: Option<SyntaxError> = .None
+    s.scan_all() catch { e => {
+        error = .Some(e)
+        s.tokens.truncate(s.known)
+    } }
+    if s.has_unused_marks { s.tokens.retain { token => token.kind != .MaybeKey } }
+    Scan { src, tokens: std.mem.take(mut s.tokens), error }
+}
+
+struct Scanner {
+    src: Source
+    priv tokens: Vec<Token>
+    /// How many tokens can't change any more: those before the first possible key.
+    priv known: u64 = 0
+    /// There may be a `MaybeKey` that is no key.
+    priv has_unused_marks: bool = false
+    priv done: bool = false
+
+    priv pos: u64 = 0
+    priv line: u32 = 0
+    /// Where the line would start if every byte since then was one column. So it moves on for byte order
+    /// marks, and for characters with several bytes.
+    priv line_base: u64 = 0
+    /// Byte order marks so far on this line, which aren't counted as columns.
+    priv marks: u32 = 0
+
+    priv flow_level: i64 = 0
+    priv indent: i64 = -1
+    priv indents: Vec<i64>
+    priv allow_simple_key: bool = true
+    /// Keys that must end on their line and within 1,024 characters.
+    priv short_keys: PossibleKeys = PossibleKeys {}
+    /// Keys inside `{}` in fixed mode, which need not (F12).
+    priv long_keys: PossibleKeys = PossibleKeys {}
+
+    // Only for fixed mode:
+    priv in_quotes: bool = false
+    /// The kind of every open flow collection: is it `{`?
+    priv flow_mappings: Vec<bool>
+    /// The last line in a flow collection that isn't indented more than the enclosing block, plus
+    /// 1 (D9).
+    priv low_line: u32 = 0
+    priv edge: Edge = Edge {}
+}
+
+priv fn Scanner.new(src: Source) -> Scanner from { src } {
+    // Enough for most files, so that the tokens don't have to move.
+    let tokens = Vec.with_capacity<Token>(src.bytes.len() / 8 + 8)
+    tokens.push(Token { kind: .StreamStart, start: Mark {}, end: Mark {} })
+    Scanner { src, tokens, indents: [], flow_mappings: [] }
+}
+
+priv fn Scanner.scan_all(mut s: Scanner) fails { SyntaxError } {
+    while !s.done {
+        let first_key = std.num.min(s.short_keys.first_token(), s.long_keys.first_token())
+        s.known = std.num.min(first_key, s.tokens.len())
+        s.fetch_more()?
+        s.drop_old_keys()?
+    }
+}
+
+// Moving through the text
+
+@inline
+priv fn Scanner.peek(s: Scanner) -> u8 { s.src.byte(s.pos) }
+
+@inline
+priv fn Scanner.peek_at(s: Scanner, offset: u64) -> u8 { s.src.byte(s.pos + offset) }
+
+@inline
+priv fn Scanner.col(s: Scanner) -> u32 { (s.pos - s.line_base).to_u32() }
+
+@inline
+priv fn Scanner.mark(s: Scanner) -> Mark { Mark { pos: s.pos.to_u32(), line: s.line, col: s.col() } }
+
+/// Moves over ASCII characters that aren't line breaks.
+@inline
+priv fn Scanner.skip(mut s: Scanner, count: u64) {
+    s.pos += count
+}
+
+/// Moves to `end`, over anything but line breaks. `is_ascii` may only be true if all of it is.
+priv fn Scanner.skip_to(mut s: Scanner, end: u64, is_ascii: bool) fails { SyntaxError } {
+    if !s.in_quotes && s.src.quoted_only(s.pos, end) is .Some(at) {
+        s.count(at)
+        let problem = unacceptable(char_at(s.src.bytes, at).code)
+        fail SyntaxError { line: s.line, col: s.col(), problem, kind: .Forbidden }
+    }
+    if is_ascii { s.pos = end } else { s.count(end) }
+}
+
+priv fn Scanner.count(mut s: Scanner, end: u64) {
+    let at = s.pos
+    s.line_base += end - at - char_count(s.src.bytes[at..end])
+    while at < end {
+        at = std.bytes.find_byte(s.src.bytes, at, end, 0xef)
+        if at < end && s.src.at_bom(at) {
+            s.marks += 1
+            s.line_base += 1
+        }
+        at += 1
+    }
+    s.pos = end
+}
+
+@inline
+priv fn Scanner.skip_spaces(mut s: Scanner) { s.skip(count_spaces(s.src.bytes, s.pos)) }
+
+priv fn Scanner.skip_blanks(mut s: Scanner) {
+    while is_tab_or_space(s.peek()) { s.skip(1) }
+}
+
+/// Spaces, and in fixed mode also tabs.
+priv fn Scanner.skip_separators(mut s: Scanner) {
+    if s.src.compat { s.skip_spaces() } else { s.skip_blanks() }
+}
+
+priv fn Scanner.skip_line(mut s: Scanner) fails { SyntaxError } {
+    let (end, is_ascii) = s.src.find_stop(s.pos, LINE_ENDS)
+    s.skip_to(end, is_ascii)?
+}
+
+priv fn Scanner.skip_line_break(mut s: Scanner) -> bool {
+    let length = s.src.line_break(s.pos)
+    if length == 0 { return false }
+    s.pos += length
+    s.line += 1
+    s.line_base = s.pos
+    s.marks = 0
+    true
+}
+
+// Errors
+
+priv fn Scanner.error_here(s: Scanner, move problem: str) -> SyntaxError {
+    SyntaxError.new(s.mark(), move problem)
+}
+
+/// An error about the character `offset` further on.
+@cold
+priv fn Scanner.found(s: Scanner, offset: u64, expected: str) -> SyntaxError {
+    s.error_here("$expected${s.src.repr(s.pos + offset)}")
+}
+
+// Possible keys and indentation
+
+/// Whether a key at this level may span lines (F12).
+priv fn Scanner.is_long_key_level(s: Scanner, level: i64) -> bool {
+    if s.src.compat || level < 1 { return false }
+    let index = (level - 1).to_u64()
+    index < s.flow_mappings.len() && s.flow_mappings[index]
+}
+
+@inline
+priv fn Scanner.is_too_long(s: Scanner, key: view PossibleKey) -> bool {
+    key.mark.line != s.line || s.col() + s.marks - (key.mark.col + key.marks_before) > MAX_KEY_LENGTH
+}
+
+@inline(always)
+priv fn Scanner.drop_old_keys(mut s: Scanner) fails { SyntaxError } {
+    while !s.short_keys.is_empty() && s.is_too_long(s.short_keys.keys[s.short_keys.dropped]) {
+        if s.short_keys.keys[s.short_keys.dropped].required {
+            fail s.error_here("could not find expected ':'")
+        }
+        s.short_keys.drop_first()
+    }
+}
+
+/// Long keys can't have a line that isn't indented enough (D9).
+priv fn Scanner.drop_unindented_keys(mut s: Scanner) {
+    while !s.long_keys.is_empty() {
+        let first = s.long_keys.dropped
+        if s.low_line <= s.long_keys.keys[first].mark.line { return }
+        if !s.is_too_long(s.long_keys.keys[first]) { return }
+        s.long_keys.drop_first()
+        s.has_unused_marks = true
+    }
+}
+
+priv fn Scanner.save_possible_key(mut s: Scanner) fails { SyntaxError } {
+    if !s.allow_simple_key { return }
+    s.remove_possible_key()?
+    let key = PossibleKey {
+        level: s.flow_level
+        token: s.tokens.len()
+        required: s.flow_level == 0 && s.indent == s.col().to_i64()
+        mark: s.mark()
+        marks_before: s.marks
+    }
+    if s.is_long_key_level(s.flow_level) {
+        s.push_empty(.MaybeKey)
+        s.long_keys.keys.push(key)
+    } else {
+        s.short_keys.keys.push(key)
+    }
+}
+
+priv fn Scanner.remove_possible_key(mut s: Scanner) fails { SyntaxError } {
+    if s.long_keys.is_at_level(s.flow_level) {
+        s.long_keys.drop_last()
+        s.has_unused_marks = true
+    } else if s.short_keys.is_at_level(s.flow_level) {
+        if s.short_keys.keys[s.short_keys.keys.len() - 1].required {
+            fail s.error_here("could not find expected ':'")
+        }
+        s.short_keys.drop_last()
+    }
+}
+
+/// Adds the tokens for the possible key before a `:`, if there is one.
+priv fn Scanner.use_possible_key(mut s: Scanner) -> bool {
+    if s.long_keys.is_at_level(s.flow_level) {
+        s.tokens[s.long_keys.keys[s.long_keys.keys.len() - 1].token].kind = .Key
+        s.long_keys.drop_last()
+        return true
+    }
+    if !s.short_keys.is_at_level(s.flow_level) { return false }
+    let key = s.short_keys.keys[s.short_keys.keys.len() - 1]
+    s.short_keys.drop_last()
+    // Not many tokens have to move, because a short key has few.
+    let at = key.token
+    let end = s.tokens.len()
+    let token = Token { kind: .Key, start: key.mark, end: key.mark }
+    s.tokens.push(token)
+    if s.flow_level == 0 && s.add_indent(key.mark.col) {
+        s.tokens.push(token)
+        s.tokens.copy_within(at + 2, at, end - at)
+        s.tokens[at + 1] = token
+        token.kind = .BlockMappingStart
+    } else {
+        s.tokens.copy_within(at + 1, at, end - at)
+    }
+    s.tokens[at] = token
+    true
+}
+
+@inline
+priv fn Scanner.unwind_indent(mut s: Scanner, column: i64) {
+    if s.flow_level == 0 && s.indent > column { s.end_blocks(column) }
+}
+
+priv fn Scanner.end_blocks(mut s: Scanner, column: i64) {
+    while s.indent > column {
+        s.indent = s.indents.try_pop() ?? -1
+        s.push_empty(.BlockEnd)
+    }
+}
+
+priv fn Scanner.add_indent(mut s: Scanner, column: u32) -> bool {
+    if s.indent >= column.to_i64() { return false }
+    s.indents.push(s.indent)
+    s.indent = column.to_i64()
+    true
+}
+
+// Choosing the next token
+
+priv fn Scanner.fetch_more(mut s: Scanner) fails { SyntaxError } {
+    if s.src.compat { s.scan_to_next_token() } else { s.scan_to_next_token_fixed()? }
+    s.drop_old_keys()?
+    s.unwind_indent(s.col().to_i64())
+    s.fetch_token()?
+    if !s.src.compat && s.flow_level != 0 { s.note_low_lines() }
+}
+
+priv fn Scanner.fetch_token(mut s: Scanner) fails { SyntaxError } {
+    let is_first = s.col() == 0
+    let b = s.peek()
+    match b {
+        0 => return s.fetch_stream_end()?
+        '%' => if is_first { return s.fetch_directive()? }
+        '-' => {
+            if is_first && s.src.at_document_marker(s.pos) {
+                return s.fetch_document_marker(.DocumentStart)?
+            }
+            if s.src.at_blank(s.pos + 1) { return s.fetch_block_entry()? }
+        }
+        '.' => {
+            if is_first && s.src.at_document_marker(s.pos) {
+                return s.fetch_document_marker(.DocumentEnd)?
+            }
+        }
+        '[' => return s.fetch_flow_start(.FlowSequenceStart)?
+        '{' => return s.fetch_flow_start(.FlowMappingStart)?
+        ']' => return s.fetch_flow_end(.FlowSequenceEnd)?
+        '}' => return s.fetch_flow_end(.FlowMappingEnd)?
+        ',' => return s.fetch_flow_entry()?
+        '?' => if s.is_key() { return s.fetch_key()? }
+        ':' => if s.is_value() { return s.fetch_value()? }
+        '*' => return s.fetch_anchor(.Alias)?
+        '&' => return s.fetch_anchor(.Anchor)?
+        '!' => return s.fetch_tag()?
+        '|' => if s.flow_level == 0 { return s.fetch_block_scalar(.Literal)? }
+        '>' => if s.flow_level == 0 { return s.fetch_block_scalar(.Folded)? }
+        '\'' => return s.fetch_quoted(.Single)?
+        '"' => return s.fetch_quoted(.Double)?
+        _ => {}
+    }
+    if s.is_plain() { return s.fetch_plain()? }
+    fail s.error_here("found character ${s.src.repr(s.pos)} that cannot start any token")
+}
+
+priv fn is_flow_indicator(b: u8) -> bool {
+    match b {
+        ',' | '[' | ']' | '{' | '}' => true
+        _ => false
+    }
+}
+
+priv fn Scanner.is_key(s: Scanner) -> bool {
+    if s.src.at_blank(s.pos + 1) { return true }
+    s.flow_level != 0 && (s.src.compat || is_flow_indicator(s.peek_at(1)))
+}
+
+priv fn Scanner.is_value(s: Scanner) -> bool {
+    if s.is_key() { return true }
+    if s.flow_level == 0 { return false }
+    let .Some(last) = s.last() else { return false }
+    match last.kind {
+        .Alias | .FlowSequenceEnd | .FlowMappingEnd => true
+        .Scalar => last.style.is_quoted()
+        _ => false
+    }
+}
+
+priv fn Scanner.is_plain(s: Scanner) -> bool {
+    match s.peek() {
+        0 | ' ' | '\t' | '\r' | '\n' | ',' | '[' | ']' | '{' | '}' | '#' | '&' => false
+        '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' => false
+        '-' => !s.src.at_blank(s.pos + 1)
+        '?' | ':' => !s.src.at_blank(s.pos + 1) && (s.flow_level == 0 || !s.src.compat)
+        _ => s.src.line_break(s.pos) == 0
+    }
+}
+
+/// The newest token, or `None` if there is only the stream start.
+priv fn Scanner.last(s: Scanner) -> Option<Token> {
+    if s.tokens.len() > 1 { .Some(s.tokens[s.tokens.len() - 1]) } else { .None }
+}
+
+// White space and comments between tokens
+
+priv fn Scanner.scan_to_next_token(mut s: Scanner) {
+    if s.pos == 0 && s.src.at_bom(0) { s.count(3) }
+    while true {
+        s.skip_spaces()
+        if s.peek() == '#' { s.count(s.src.line_end(s.pos)) }
+        if !s.skip_line_break() { return }
+        if s.flow_level == 0 { s.allow_simple_key = true }
+    }
+}
+
+/// F1 and F10.
+priv fn Scanner.scan_to_next_token_fixed(mut s: Scanner) fails { SyntaxError } {
+    if s.pos == 0 && s.src.at_bom(0) { s.count(3) }
+    let after_block_scalar = s.last() is .Some(last) && last.is_block_scalar()
+    while true {
+        if s.skip_space_and_boms() is .Some(tab) {
+            let is_content = s.peek() != '#' && !s.src.at_line_end(s.pos)
+            if after_block_scalar || is_content && tab.col.to_i64() <= s.indent {
+                fail SyntaxError.new(tab, "found character '\\t' that cannot start any token")
+            }
+        }
+        if s.peek() == '#' {
+            after_block_scalar = false
+            s.skip_line()?
+        }
+        if !s.skip_line_break() { break }
+        if s.flow_level == 0 { s.allow_simple_key = true }
+    }
+    if s.flow_level != 0 && s.col().to_i64() <= s.indent { s.low_line = s.line + 1 }
+    s.drop_unindented_keys()
+}
+
+/// Returns the first tab, if only spaces come before it on its line.
+priv fn Scanner.skip_space_and_boms(mut s: Scanner) -> Option<Mark> {
+    let tab: Option<Mark> = .None
+    while true {
+        match s.peek() {
+            ' ' => s.skip_spaces()
+            '\t' => {
+                if tab.is_none() && s.src.only_spaces_before(s.pos) { tab = .Some(s.mark()) }
+                if s.flow_level == 0 { s.allow_simple_key = false }
+                s.skip(1)
+            }
+            _ => {
+                if !s.is_skippable_bom() { return tab }
+                s.count(s.pos + 3)
+            }
+        }
+    }
+    tab
+}
+
+priv fn Scanner.is_skippable_bom(mut s: Scanner) -> bool {
+    if s.col() != 0 || !s.src.at_bom(s.pos) { return false }
+    let .Some(last) = s.last() else { return true }
+    match last.kind {
+        .DocumentEnd => true
+        .Directive => false
+        _ => s.at_document_edge()
+    }
+}
+
+/// At `---` or `...`, or a byte order mark that belongs to one or to the end.
+@inline
+priv fn Scanner.at_document_edge(mut s: Scanner) -> bool {
+    let b = s.peek()
+    if b != '-' && b != '.' && b != 0xef { return false }
+    s.col() == 0 && (s.src.at_document_marker(s.pos) || s.flow_level == 0 && s.bom_before_edge())
+}
+
+/// Looks ahead over byte order marks, blank lines and comments. All lines passed have the same
+/// answer, so it is kept to avoid quadratic time (D7).
+priv fn Scanner.bom_before_edge(mut s: Scanner) -> bool {
+    if !s.src.at_bom(s.pos) { return false }
+    if s.pos >= s.edge.start && s.pos < s.edge.end { return s.edge.answer }
+    let src = s.src
+    let at = s.pos
+    let answer = false
+    while true {
+        while src.at_bom(at) { at += 3 }
+        if src.at_document_marker(at) {
+            answer = true
+            break
+        }
+        while is_tab_or_space(src.byte(at)) { at += 1 }
+        if src.byte(at) == '#' { at = src.line_end(at) }
+        let length = src.line_break(at)
+        if length == 0 {
+            answer = src.byte(at) == 0
+            break
+        }
+        at += length
+    }
+    s.edge = Edge { start: s.pos, end: at, answer }
+    answer
+}
+
+/// D9, for lines inside a scalar.
+priv fn Scanner.note_low_lines(mut s: Scanner) {
+    let .Some(token) = s.last() else { return }
+    if token.kind != .Scalar || token.start.line == token.end.line { return }
+    let end = token.end.at()
+    let at = token.start.at()
+    let line = token.start.line
+    while at < end {
+        let length = s.src.line_break(at)
+        if length == 0 {
+            at += 1
+            continue
+        }
+        at += length
+        line += 1
+        let start = at
+        while at < end && s.src.byte(at) == ' ' { at += 1 }
+        let spaces = at - start
+        while at < end && is_tab_or_space(s.src.byte(at)) { at += 1 }
+        let is_blank = at >= end || s.src.line_break(at) > 0
+        if !is_blank && spaces.to_i64() <= s.indent { s.low_line = line + 1 }
+    }
+}
+
+// Tokens without text
+
+/// Adds a token that has no characters.
+priv fn Scanner.push_empty(mut s: Scanner, kind: Kind) { s.push_indicator(kind, 0) }
+
+priv fn Scanner.push_indicator(mut s: Scanner, kind: Kind, length: u64) {
+    let start = s.mark()
+    s.skip(length)
+    s.tokens.push(Token { kind, start, end: s.mark() })
+}
+
+priv fn Scanner.push_block_start(mut s: Scanner, kind: Kind) {
+    if s.add_indent(s.col()) { s.push_empty(kind) }
+}
+
+priv fn Scanner.fetch_stream_end(mut s: Scanner) fails { SyntaxError } {
+    s.unwind_indent(-1)
+    s.remove_possible_key()?
+    s.allow_simple_key = false
+    if !s.long_keys.is_empty() { s.has_unused_marks = true }
+    s.short_keys = PossibleKeys {}
+    s.long_keys = PossibleKeys {}
+    s.push_empty(.StreamEnd)
+    s.done = true
+}
+
+priv fn Scanner.fetch_document_marker(mut s: Scanner, kind: Kind) fails { SyntaxError } {
+    s.unwind_indent(-1)
+    s.remove_possible_key()?
+    s.allow_simple_key = false
+    s.push_indicator(kind, 3)
+}
+
+priv fn Scanner.fetch_flow_start(mut s: Scanner, kind: Kind) fails { SyntaxError } {
+    s.save_possible_key()?
+    s.flow_level += 1
+    s.flow_mappings.push(kind == .FlowMappingStart)
+    s.allow_simple_key = true
+    s.push_indicator(kind, 1)
+}
+
+/// The level goes below 0 after a stray `]` or `}`, as in PyYAML.
+priv fn Scanner.fetch_flow_end(mut s: Scanner, kind: Kind) fails { SyntaxError } {
+    s.remove_possible_key()?
+    s.flow_level -= 1
+    s.flow_mappings.try_pop()
+    s.allow_simple_key = false
+    s.push_indicator(kind, 1)
+}
+
+priv fn Scanner.fetch_flow_entry(mut s: Scanner) fails { SyntaxError } {
+    s.allow_simple_key = true
+    s.remove_possible_key()?
+    s.push_indicator(.FlowEntry, 1)
+}
+
+priv fn Scanner.fetch_block_entry(mut s: Scanner) fails { SyntaxError } {
+    if s.flow_level == 0 {
+        if !s.allow_simple_key { fail s.error_here("sequence entries are not allowed here") }
+        s.push_block_start(.BlockSequenceStart)
+    }
+    s.allow_simple_key = true
+    s.remove_possible_key()?
+    s.push_indicator(.BlockEntry, 1)
+}
+
+priv fn Scanner.fetch_key(mut s: Scanner) fails { SyntaxError } {
+    if s.flow_level == 0 {
+        if !s.allow_simple_key { fail s.error_here("mapping keys are not allowed here") }
+        s.push_block_start(.BlockMappingStart)
+    }
+    s.allow_simple_key = s.flow_level == 0
+    s.remove_possible_key()?
+    s.push_indicator(.Key, 1)
+}
+
+priv fn Scanner.fetch_value(mut s: Scanner) fails { SyntaxError } {
+    if s.use_possible_key() {
+        s.allow_simple_key = false
+    } else {
+        if s.flow_level == 0 {
+            if !s.allow_simple_key { fail s.error_here("mapping values are not allowed here") }
+            s.push_block_start(.BlockMappingStart)
+        }
+        s.allow_simple_key = s.flow_level == 0
+        s.remove_possible_key()?
+    }
+    s.push_indicator(.Value, 1)
+}
+
+// Directives
+
+priv fn Scanner.fetch_directive(mut s: Scanner) fails { SyntaxError } {
+    s.unwind_indent(-1)
+    s.remove_possible_key()?
+    s.allow_simple_key = false
+
+    let token = Token { kind: .Directive, start: s.mark(), end: s.mark() }
+    s.skip(1)
+    let name = s.pos
+    s.scan_directive_name()?
+    if std.bytes.eq(s.src.bytes[name..s.pos], b"YAML") {
+        token.style = .YamlDirective
+        s.scan_yaml_directive()?
+        token.end = s.mark()
+    } else if std.bytes.eq(s.src.bytes[name..s.pos], b"TAG") {
+        token.style = .TagDirective
+        s.scan_tag_directive()?
+        token.end = s.mark()
+    } else {
+        token.end = s.mark()
+        s.skip_line()?
+    }
+    s.skip_rest_of_line()?
+    s.tokens.push(token)
+}
+
+priv fn Scanner.scan_directive_name(mut s: Scanner) fails { SyntaxError } {
+    let end = s.pos
+    if s.src.compat {
+        while is_word(s.src.byte(end)) { end += 1 }
+    } else {
+        while !s.src.at_blank(end) && !s.src.at_bom(end) { end += 1 }
+    }
+    if end == s.pos { fail s.found(0, NOT_WORD) }
+    s.skip_to(end, false)?
+    if !s.src.at_separator(s.pos) { fail s.found(0, NOT_WORD) }
+}
+
+priv fn Scanner.scan_yaml_directive(mut s: Scanner) fails { SyntaxError } {
+    s.skip_separators()
+    s.scan_directive_number()?
+    if s.peek() != '.' { fail s.found(0, "expected a digit or '.', but found ") }
+    s.skip(1)
+    s.scan_directive_number()?
+    if !s.src.at_separator(s.pos) { fail s.found(0, "expected a digit or ' ', but found ") }
+}
+
+priv fn Scanner.scan_directive_number(mut s: Scanner) fails { SyntaxError } {
+    let digits: u64 = 0
+    while is_digit(s.peek_at(digits)) { digits += 1 }
+    if digits == 0 { fail s.found(0, "expected a digit, but found ") }
+    if s.src.config && digits > MAX_DIGITS {
+        fail SyntaxError { line: s.line, col: s.col(), problem: "number is too long", kind: .HugeNumber }
+    }
+    s.skip(digits)
+}
+
+priv fn Scanner.scan_tag_directive(mut s: Scanner) fails { SyntaxError } {
+    s.skip_separators()
+    s.scan_tag_handle()?
+    if s.src.at_line_end(s.pos) || !s.src.at_separator(s.pos) {
+        fail s.found(0, "expected ' ', but found ")
+    }
+    s.skip_separators()
+    s.scan_tag_uri(true)?
+    if !s.src.at_separator(s.pos) { fail s.found(0, "expected ' ', but found ") }
+}
+
+/// After a directive or a block scalar header: a comment at most.
+priv fn Scanner.skip_rest_of_line(mut s: Scanner) fails { SyntaxError } {
+    s.skip_separators()
+    if s.peek() == '#' { s.skip_line()? }
+    if !s.src.at_line_end(s.pos) {
+        fail s.found(0, "expected a comment or a line break, but found ")
+    }
+    let _ = s.skip_line_break()
+}
+
+// Anchors, aliases and tags
+
+priv fn Scanner.fetch_anchor(mut s: Scanner, kind: Kind) fails { SyntaxError } {
+    s.save_possible_key()?
+    s.allow_simple_key = false
+    let start = s.mark()
+    s.skip(1)
+    let end = s.pos
+    if s.src.compat {
+        while is_word(s.src.byte(end)) { end += 1 }
+    } else {
+        end = s.fixed_anchor_end(kind)
+    }
+    if end == s.pos { fail s.found(0, NOT_WORD) }
+    s.skip_to(end, false)?
+    let ends_well = s.src.at_blank(s.pos) || match s.peek() {
+        '?' | ':' | ',' | ']' | '}' | '%' | '@' | '`' => true
+        _ => false
+    }
+    if !ends_well { fail s.found(0, NOT_WORD) }
+    s.tokens.push(Token { kind, start, end: s.mark() })
+}
+
+/// F7.
+priv fn Scanner.fixed_anchor_end(s: Scanner, kind: Kind) -> u64 {
+    let stops_at_colon = kind == .Alias && s.flow_level != 0
+    let end = s.pos
+    while !s.src.at_blank(end) && !is_flow_indicator(s.src.byte(end)) && !s.src.at_bom(end) {
+        if stops_at_colon && s.src.byte(end) == ':' { break }
+        end += 1
+    }
+    if end > s.pos && s.src.byte(end - 1) == ':' { end - 1 } else { end }
+}
+
+priv fn Scanner.fetch_tag(mut s: Scanner) fails { SyntaxError } {
+    s.save_possible_key()?
+    s.allow_simple_key = false
+    let start = s.mark()
+    if s.peek_at(1) == '<' {
+        s.skip(2)
+        s.scan_tag_uri(true)?
+        if s.peek() != '>' { fail s.found(0, "expected '>', but found ") }
+        s.skip(1)
+    } else if s.src.at_blank(s.pos + 1) || s.ends_flow_tag(s.pos + 1) {
+        s.skip(1)
+    } else {
+        let at = s.pos + 1
+        while !s.src.at_separator(at) && !s.ends_flow_tag(at) && s.src.byte(at) != '!' { at += 1 }
+        if s.src.byte(at) == '!' { s.scan_tag_handle()? } else { s.skip(1) }
+        s.scan_tag_uri(false)?
+    }
+    let next = s.peek()
+    let ends_well = s.src.at_separator(s.pos) || s.ends_flow_tag(s.pos) && next != '[' && next != '{'
+    if !ends_well { fail s.found(0, "expected ' ', but found ") }
+    s.tokens.push(Token { kind: .Tag, start, end: s.mark() })
+}
+
+/// F8: at a flow indicator inside `[]` or `{}`.
+priv fn Scanner.ends_flow_tag(s: Scanner, at: u64) -> bool {
+    !s.src.compat && s.flow_level != 0 && is_flow_indicator(s.src.byte(at))
+}
+
+priv fn Scanner.scan_tag_handle(mut s: Scanner) fails { SyntaxError } {
+    if s.peek() != '!' { fail s.found(0, "expected '!', but found ") }
+    let length: u64 = 1
+    let next = s.peek_at(1)
+    if next != ' ' && (s.src.compat || next != '\t') {
+        while is_word(s.peek_at(length)) { length += 1 }
+        if s.peek_at(length) != '!' {
+            s.skip(length)
+            fail s.found(0, "expected '!', but found ")
+        }
+        length += 1
+    }
+    s.skip(length)
+}
+
+/// F8 and F9. `any` is false for a shorthand tag, which can't have flow indicators inside `[]` and
+/// `{}`.
+priv fn Scanner.scan_tag_uri(mut s: Scanner, any: bool) fails { SyntaxError } {
+    let start = s.pos
+    while true {
+        let b = s.peek()
+        if b == '%' {
+            s.scan_uri_escapes()?
+            continue
+        }
+        if !is_uri_char(b) && (b != '#' || s.src.compat) { break }
+        if !any && s.ends_flow_tag(s.pos) { break }
+        s.skip(1)
+    }
+    if s.pos == start { fail s.found(0, "expected URI, but found ") }
+}
+
+priv fn is_uri_char(b: u8) -> bool {
+    match b {
+        '-' | ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '_' | '.' => true
+        '!' | '~' | '*' | '\'' | '(' | ')' | '[' | ']' => true
+        _ => is_alphanumeric(b)
+    }
+}
+
+priv fn Scanner.scan_uri_escapes(mut s: Scanner) fails { SyntaxError } {
+    let mark = s.mark()
+    let codes: Vec<u8> = []
+    while s.peek() == '%' {
+        s.skip(1)
+        let code = s.scan_hex(2, "URI escape sequence")?
+        codes.push(code.to_u8())
+        s.skip(2)
+    }
+    if first_bad_utf8(codes) is .Some(bad) { fail SyntaxError.new(mark, utf8_problem(codes, bad)) }
+}
+
+/// The number that is next. It doesn't move.
+priv fn Scanner.scan_hex(s: Scanner, length: u64, what: str) -> u32 fails { SyntaxError } {
+    let code: u32 = 0
+    for k in 0..length {
+        let .Some(digit) = hex_digit(s.peek_at(k)) else {
+            fail s.found(k, "expected $what of $length hexadecimal numbers, but found ")
+        }
+        code = code << 4 | digit
+    }
+    code
+}
+
+// Scalars
+
+priv fn Scanner.fetch_quoted(mut s: Scanner, style: Style) fails { SyntaxError } {
+    s.save_possible_key()?
+    s.allow_simple_key = false
+    s.in_quotes = true
+    let token = s.scan_quoted(style)?
+    s.in_quotes = false
+    s.tokens.push(token)
+}
+
+priv fn Scanner.scan_quoted(mut s: Scanner, style: Style) -> Token fails { SyntaxError } {
+    let stops = if style == .Double { DOUBLE_QUOTED_STOPS } else { SINGLE_QUOTED_STOPS }
+    let token = Token {
+        kind: .Scalar, style, verbatim: true, empty: true, start: s.mark(), end: s.mark()
+    }
+    s.skip(1)
+    while true {
+        let (end, is_ascii) = s.src.find_stop(s.pos, stops)
+        if end > s.pos {
+            s.skip_to(end, is_ascii)?
+            token.empty = false
+        }
+        match s.peek() {
+            0 => fail s.error_here("found unexpected end of stream")
+            '\'' => {
+                if s.peek_at(1) != '\'' { break }
+                s.skip(2)
+                token.empty = false
+                token.verbatim = false
+            }
+            '"' => break
+            '\\' => {
+                token.verbatim = false
+                if s.scan_escape()? { token.empty = false }
+            }
+            _ => {
+                s.skip_line_break()
+                token.empty = false
+                token.verbatim = false
+                s.scan_quoted_breaks()?
+            }
+        }
+    }
+    s.skip(1)
+    token.end = s.mark()
+    token
+}
+
+/// Moves past an escape. Returns whether it stands for any characters.
+priv fn Scanner.scan_escape(mut s: Scanner) -> bool fails { SyntaxError } {
+    s.skip(1)
+    let length: u64 = match s.peek() {
+        '0' | 'a' | 'b' | 't' | '\t' | 'n' | 'v' | 'f' | 'r' | 'e' | ' ' | '"' | '\\' | '/' | 'N'
+        | '_' | 'L' | 'P' => {
+            s.skip(1)
+            return true
+        }
+        'x' => 2
+        'u' => 4
+        'U' => 8
+        _ => {
+            if s.skip_line_break() { return s.scan_quoted_breaks()? }
+            fail s.found(0, "found unknown escape character ")
+        }
+    }
+    s.skip(1)
+    if s.scan_hex(length, "escape sequence")? > 0x10_ffff {
+        fail s.error_here("found escape sequence for a character above U+10FFFF")
+    }
+    s.skip(length)
+    true
+}
+
+/// Blank lines inside quotes. Returns whether there were any.
+priv fn Scanner.scan_quoted_breaks(mut s: Scanner) -> bool fails { SyntaxError } {
+    let found = false
+    while true {
+        if s.src.at_document_marker(s.pos) {
+            fail s.error_here("found unexpected document separator")
+        }
+        s.skip_blanks()
+        if !s.skip_line_break() { break }
+        found = true
+    }
+    found
+}
+
+priv fn Scanner.fetch_plain(mut s: Scanner) fails { SyntaxError } {
+    s.save_possible_key()?
+    s.allow_simple_key = false
+    let token = Token { kind: .Scalar, start: s.mark(), end: s.mark() }
+    let indent = s.indent + 1
+    let in_flow = s.flow_level != 0
+    while s.peek() != '#' {
+        let (end, is_ascii) = s.plain_run_end(in_flow)
+        if end == s.pos { break }
+        s.allow_simple_key = false
+        s.skip_to(end, is_ascii)?
+        token.end = s.mark()
+        let more = if s.src.compat { s.scan_plain_spaces() } else { s.scan_plain_spaces_fixed(indent) }
+        if !more || !in_flow && s.col().to_i64() < indent { break }
+    }
+    token.verbatim = token.start.line == token.end.line
+    s.tokens.push(token)
+}
+
+/// Where a part of a plain scalar ends, and whether it is all ASCII. It may have single spaces, because
+/// most scalars with spaces only have those.
+priv fn Scanner.plain_run_end(s: Scanner, in_flow: bool) -> (u64, bool) {
+    let src = s.src
+    let is_ascii = true
+    let end = s.pos
+    while true {
+        let (stop, is_part_ascii) = if in_flow {
+            src.find_stop(end, FLOW_PLAIN_STOPS)
+        } else {
+            src.find_stop(end, PLAIN_STOPS)
+        }
+        end = stop
+        is_ascii = is_ascii && is_part_ascii
+        let next = src.byte(end + 1)
+        match src.byte(end) {
+            ' ' => {
+                // Another stop is left to the slow path.
+                match next {
+                    0 | ' ' | '\t' | '\r' | '\n' | ':' | '#' | '?' => break
+                    _ => if next >= 0x80 || in_flow && is_flow_indicator(next) { break }
+                }
+            }
+            ':' => if src.at_blank(end + 1) || in_flow && is_flow_indicator(next) { break }
+            '#' => {}
+            '?' => if src.compat { break }
+            _ => break
+        }
+        end += 1
+    }
+    (end, is_ascii)
+}
+
+/// Moves past the space after a part of a plain scalar. Returns whether the scalar may continue.
+priv fn Scanner.scan_plain_spaces(mut s: Scanner) -> bool {
+    let start = s.pos
+    s.skip_spaces()
+    if !s.skip_line_break() { return s.pos > start }
+    s.allow_simple_key = true
+    // Always at the start of a line here.
+    while !s.src.at_document_marker(s.pos) {
+        s.skip_spaces()
+        if !s.skip_line_break() { return true }
+    }
+    false
+}
+
+/// F2 and F10.
+priv fn Scanner.scan_plain_spaces_fixed(mut s: Scanner, indent: i64) -> bool {
+    let start = s.pos
+    s.skip_blanks()
+    if !s.skip_line_break() { return s.pos > start }
+    s.allow_simple_key = true
+    while !s.at_document_edge() {
+        match s.peek() {
+            ' ' => s.skip_spaces()
+            '\t' => {
+                let end = s.pos
+                while is_tab_or_space(s.src.byte(end)) { end += 1 }
+                let is_low = s.col().to_i64() < indent && s.src.only_spaces_before(s.pos)
+                // Not indented enough. scan_to_next_token_fixed reports it.
+                if is_low && !s.src.at_line_end(end) { return true }
+                s.skip(end - s.pos)
+                s.allow_simple_key = false
+            }
+            _ => {
+                if !s.skip_line_break() { return true }
+                s.allow_simple_key = true
+            }
+        }
+    }
+    false
+}
+
+priv fn Scanner.fetch_block_scalar(mut s: Scanner, style: Style) fails { SyntaxError } {
+    s.allow_simple_key = true
+    s.remove_possible_key()?
+    let token = Token { kind: .Scalar, style, start: s.mark(), end: s.mark() }
+    s.skip(1)
+    let header = s.scan_block_header()?
+    s.skip_rest_of_line()?
+
+    let indent = std.num.max(s.indent + 1, 1)
+    let breaks = match header.increment {
+        .Some(increment) => {
+            indent += increment.to_i64() - 1
+            s.scan_block_breaks(indent)
+        }
+        .None => {
+            let (breaks, widest) = s.scan_block_indentation()
+            let is_unindented = !s.src.compat && s.indent == -1 && widest == 0
+            indent = if is_unindented { 0 } else { std.num.max(indent, widest.to_i64()) }
+            breaks
+        }
+    }
+    token.end = breaks.end
+    token.empty = !(header.keep && breaks.found)
+    while s.col().to_i64() == indent && !s.block_scalar_ends(indent) {
+        token.empty = false
+        s.skip_line()?
+        s.skip_line_break()
+        token.end = s.scan_block_breaks(indent).end
+    }
+    token.indent = indent.to_u32()
+    s.tokens.push(token)
+}
+
+priv fn Scanner.block_scalar_ends(mut s: Scanner, indent: i64) -> bool {
+    s.peek() == 0 || !s.src.compat && indent == 0 && s.at_document_edge()
+}
+
+@derive(Copy)
+struct BlockHeader {
+    /// It has a `+`.
+    keep: bool = false
+    increment: Option<u8> = .None
+}
+
+/// Blank lines in a block scalar: whether there are any, and the position after them.
+@derive(Copy)
+struct Breaks {
+    found: bool = false
+    end: Mark
+}
+
+priv fn Scanner.scan_block_header(mut s: Scanner) -> BlockHeader fails { SyntaxError } {
+    let header = BlockHeader {}
+    let has_chomping = s.scan_chomping(mut header)
+    if s.peek() == '0' {
+        fail s.error_here("expected indentation indicator in the range 1-9, but found 0")
+    }
+    if is_digit(s.peek()) {
+        header.increment = .Some(s.peek() - '0')
+        s.skip(1)
+        if !has_chomping { s.scan_chomping(mut header) }
+    }
+    if !s.src.at_separator(s.pos) {
+        fail s.found(0, "expected chomping or indentation indicators, but found ")
+    }
+    header
+}
+
+priv fn Scanner.scan_chomping(mut s: Scanner, mut header: BlockHeader) -> bool {
+    let b = s.peek()
+    if b != '+' && b != '-' { return false }
+    header.keep = b == '+'
+    s.skip(1)
+    true
+}
+
+/// Leading blank lines, and the most spaces on a line.
+priv fn Scanner.scan_block_indentation(mut s: Scanner) -> (Breaks, u32) {
+    let breaks = Breaks { end: s.mark() }
+    let widest: u32 = 0
+    while true {
+        s.skip_spaces()
+        widest = std.num.max(widest, s.col())
+        if !s.skip_line_break() { break }
+        breaks = Breaks { found: true, end: s.mark() }
+    }
+    (breaks, widest)
+}
+
+priv fn Scanner.scan_block_breaks(mut s: Scanner, indent: i64) -> Breaks {
+    let breaks = Breaks { end: s.mark() }
+    while true {
+        let missing = indent - s.col().to_i64()
+        if missing > 0 {
+            s.skip(std.num.min(missing.to_u64(), count_spaces(s.src.bytes, s.pos)))
+        }
+        if !s.skip_line_break() { break }
+        breaks = Breaks { found: true, end: s.mark() }
+    }
+    breaks
+}
+
+pub fn unacceptable(c: u32) -> str {
+    let code: Vec<u8> = []
+    code.push_hex(c.to_u64(), 4, .Lower)
+    "unacceptable character #x${code.into_str_lossy()}: special characters are not allowed"
+}
+
+pub fn is_alphanumeric(b: u8) -> bool {
+    is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+priv fn is_word(b: u8) -> bool { is_alphanumeric(b) || b == '-' || b == '_' }
+
+pub fn hex_digit(b: u8) -> Option<u32> {
+    let c = b.to_u32()
+    if is_digit(b) { return .Some(c - 0x30) }
+    if b >= 'a' && b <= 'f' { return .Some(c - 0x61 + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(c - 0x41 + 10) }
+    .None
+}
+
+/// Python's description of a UTF-8 error.
+priv fn utf8_problem(codes: [u8], bad: BadUtf8) -> str {
+    let first = codes[bad.start]
+    let last = std.num.max(bad.at, bad.start + 1) - 1
+    let reason = if bad.at >= codes.len() {
+        "unexpected end of data"
+    } else if bad.at == bad.start && (first < 0xc2 || first > 0xf4) {
+        "invalid start byte"
+    } else {
+        "invalid continuation byte"
+    }
+    if last > bad.start {
+        return "'utf-8' codec can't decode bytes in position ${bad.start}-$last: $reason"
+    }
+    let code: Vec<u8> = []
+    code.push_hex(first.to_u64(), 2, .Lower)
+    "'utf-8' codec can't decode byte 0x${code.into_str_lossy()} in position ${bad.start}: $reason"
+}

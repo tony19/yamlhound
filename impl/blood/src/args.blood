@@ -1,0 +1,365 @@
+/// The command line, read as Python's argparse does: options can be shortened and joined, and file
+/// names must all be in one place.
+namespace yamlhound
+
+/// `Files` is the file names, and not an option.
+@derive(Copy, Eq)
+priv enum Action {
+    Help
+    Stdin
+    ConfigFile
+    ConfigData
+    ListFiles
+    Format
+    Strict
+    NoWarnings
+    Version
+    Compat
+    NoCompat
+    Jobs
+    Files
+}
+
+@derive(Copy)
+priv struct Spelling {
+    name: view str
+    action: Action
+}
+
+/// In the order in which argparse knows them.
+priv fn spellings() -> Vec<Spelling> from {} {
+    [
+        Spelling { name: "-h", action: .Help },
+        Spelling { name: "--help", action: .Help },
+        Spelling { name: "-", action: .Stdin },
+        Spelling { name: "-c", action: .ConfigFile },
+        Spelling { name: "--config-file", action: .ConfigFile },
+        Spelling { name: "-d", action: .ConfigData },
+        Spelling { name: "--config-data", action: .ConfigData },
+        Spelling { name: "--list-files", action: .ListFiles },
+        Spelling { name: "-f", action: .Format },
+        Spelling { name: "--format", action: .Format },
+        Spelling { name: "-s", action: .Strict },
+        Spelling { name: "--strict", action: .Strict },
+        Spelling { name: "--no-warnings", action: .NoWarnings },
+        Spelling { name: "-v", action: .Version },
+        Spelling { name: "--version", action: .Version },
+        Spelling { name: "--compat", action: .Compat },
+        Spelling { name: "--no-compat", action: .NoCompat },
+        Spelling { name: "-j", action: .Jobs },
+    ]
+}
+
+priv fn Action.name(a: Action) -> str {
+    if a == .Files { return "FILE_OR_DIR" }
+    let names: Vec<str> = []
+    for spelling in spellings() {
+        if spelling.action == a { names.push(spelling.name.to_owned()) }
+    }
+    std.text.join(names, "/")
+}
+
+priv fn Action.takes_value(a: Action) -> bool { a is .ConfigFile | .ConfigData | .Format | .Jobs }
+
+/// The option that can't be used together with this one.
+priv fn Action.conflict(a: Action) -> Option<Action> {
+    match a {
+        .Stdin => .Some(.Files)
+        .Files => .Some(.Stdin)
+        .ConfigFile => .Some(.ConfigData)
+        .ConfigData => .Some(.ConfigFile)
+        _ => .None
+    }
+}
+
+priv fn Action.error(a: Action, problem: [u8]) -> Exit {
+    let text = std.bytes.of_str("argument ${a.name()}: ")
+    text.push_bytes(problem)
+    .Usage(text)
+}
+
+/// Paths and other text are in Python's form.
+pub struct Args {
+    files: Vec<Vec<u8>> = []
+    stdin: bool = false
+    config_file: Option<Vec<u8>> = .None
+    config_data: Option<Vec<u8>> = .None
+    list_files: bool = false
+    /// `None` for `auto`.
+    format: Option<Format> = .None
+    strict: bool = false
+    no_warnings: bool = false
+    compat: Option<bool> = .None
+    jobs: u64 = 1
+}
+
+/// Why nothing is linted.
+pub enum Exit {
+    Help
+    Version
+    /// The end of the message on stderr.
+    Usage(Vec<u8>)
+}
+
+/// What an argument that looks like an option may mean.
+priv struct Match {
+    action: Action
+    /// The full spelling.
+    name: str
+    /// Whether a `=` comes before the value.
+    has_equals: bool = false
+    value: Option<Vec<u8>> = .None
+}
+
+priv enum ArgKind {
+    Positional
+    Separator
+    /// No matches mean that the option is unknown.
+    Option(Vec<Match>)
+}
+
+priv fn classify(arg: [u8]) -> ArgKind {
+    if !std.bytes.starts_with(arg, b"-") { return .Positional }
+    let equals = std.bytes.find_byte(arg, 0, arg.len(), '=')
+    let start = arg[..equals]
+    let has_equals = equals < arg.len()
+    let after_equals: Option<Vec<u8>> = .None
+    if has_equals { after_equals = .Some(arg[equals + 1..].to_vec()) }
+    if find_option(arg) is .Some(found) {
+        return .Option([Match { action: found.action, name: found.name.to_owned() }])
+    }
+    if has_equals && find_option(start) is .Some(found) {
+        let name = found.name.to_owned()
+        return .Option([Match { action: found.action, name, has_equals, value: after_equals }])
+    }
+
+    let matches: Vec<Match> = []
+    for spelling in spellings() {
+        let name = spelling.name.to_owned()
+        let action = spelling.action
+        // A single `-` is an option of its own.
+        if arg[1] != '-' && std.bytes.eq(arg[..2], name) {
+            matches.push(Match { action, name, value: .Some(arg[2..].to_vec()) })
+        } else if std.bytes.starts_with(name, start) {
+            matches.push(Match { action, name, has_equals, value: after_equals.clone() })
+        }
+    }
+    // Shortened options that yamllint has keep their meaning.
+    if matches.any({ m => !m.is_new() }) { matches.retain { m => !m.is_new() } }
+    if matches.is_empty() && (is_negative_number(arg) || std.bytes.count_byte(arg, ' ') > 0) {
+        return .Positional
+    }
+    .Option(matches)
+}
+
+/// Whether yamllint doesn't have the option.
+priv fn Match.is_new(m: Match) -> bool { m.action is .Compat | .NoCompat | .Jobs }
+
+priv fn find_option(name: [u8]) -> Option<Spelling> from {} {
+    for spelling in spellings() {
+        if std.bytes.eq(spelling.name, name) { return .Some(spelling) }
+    }
+    .None
+}
+
+/// Starts with a number below 0.
+priv fn is_negative_number(arg: [u8]) -> bool {
+    let number = if std.bytes.starts_with(arg, b"-.") { arg[2..] } else { arg[1..] }
+    !number.is_empty() && digit_value(char_at(number, 0).code).is_some()
+}
+
+priv struct ArgParser {
+    args: [Vec<u8>]
+    kinds: Vec<ArgKind>
+    result: Args = Args {}
+    seen: Vec<Action> = []
+    /// Whether file names have been read. Later ones are unknown arguments.
+    has_files: bool = false
+    unknown: Vec<Vec<u8>> = []
+}
+
+pub fn parse_args(args: [Vec<u8>]) -> Args fails { Exit } {
+    let kinds: Vec<ArgKind> = []
+    let after_separator = false
+    for arg in args {
+        if after_separator {
+            kinds.push(.Positional)
+        } else if std.bytes.eq(arg, b"--") {
+            after_separator = true
+            kinds.push(.Separator)
+        } else {
+            kinds.push(classify(arg))
+        }
+    }
+    let p = ArgParser { args, kinds }
+    p.run()?
+    if !p.has_seen(.Files) && !p.has_seen(.Stdin) {
+        fail Exit.Usage(b"one of the arguments FILE_OR_DIR - is required".to_vec())
+    }
+    if !p.unknown.is_empty() {
+        let text = b"unrecognized arguments:".to_vec()
+        for arg in p.unknown {
+            text.push(' ')
+            text.push_bytes(arg)
+        }
+        fail Exit.Usage(text)
+    }
+    p.result
+}
+
+priv fn ArgParser.has_seen(p: ArgParser, action: Action) -> bool {
+    p.seen.any { a => a == action }
+}
+
+priv fn ArgParser.run(mut p: ArgParser) fails { Exit } {
+    let at: u64 = 0
+    while at < p.args.len() {
+        if p.kinds[at] is .Option(matches) {
+            at = p.option(at, matches.clone())?
+            continue
+        }
+        let end = at
+        while end < p.args.len() && !(p.kinds[end] is .Option(_)) { end += 1 }
+        p.positionals(at, end)?
+        at = end
+    }
+}
+
+priv fn ArgParser.positionals(mut p: ArgParser, start: u64, end: u64) fails { Exit } {
+    if p.has_files {
+        for i in start..end { p.unknown.push(p.args[i].clone()) }
+        return
+    }
+    p.has_files = true
+    for i in start..end {
+        if !(p.kinds[i] is .Separator) { p.result.files.push(p.args[i].clone()) }
+    }
+    if !p.result.files.is_empty() { p.see(.Files)? }
+}
+
+/// Reads one argument with options, and the value after it if there is one. Returns where to go on.
+priv fn ArgParser.option(mut p: ArgParser, at: u64, move matches: Vec<Match>) -> u64
+    fails { Exit } {
+    if matches.len() > 1 {
+        let names: Vec<str> = []
+        for m in matches { names.push(m.name.clone()) }
+        let text = b"ambiguous option: ".to_vec()
+        text.push_bytes(p.args[at])
+        text.push_str(" could match ")
+        text.push_str(std.text.join(names, ", "))
+        fail Exit.Usage(text)
+    }
+    let end = at + 1
+    let .Some(current) = matches.try_pop() else {
+        p.unknown.push(p.args[at].clone())
+        return end
+    }
+    let found: Vec<(Action, Vec<u8>)> = []
+    while true {
+        let action = current.action
+        let .Some(value) = current.value.clone() else {
+            if action.takes_value() {
+                if end == p.args.len() || !(p.kinds[end] is .Positional) {
+                    fail action.error(b"expected one argument")
+                }
+                found.push((action, p.args[end].clone()))
+                end += 1
+            } else {
+                found.push((action, []))
+            }
+            break
+        }
+        if action.takes_value() {
+            found.push((action, value))
+            break
+        }
+        // More one-letter options may be joined to this one.
+        let is_short = current.name.len() == 2
+        if !is_short || value.is_empty() || current.has_equals || value[0] == '-' {
+            let problem = b"ignored explicit argument ".to_vec()
+            problem.push_bytes(repr(value))
+            fail action.error(problem)
+        }
+        found.push((action, []))
+        let .Some(next) = find_option(['-', value[0]]) else {
+            let unknown = b"-".to_vec()
+            unknown.push_bytes(value)
+            p.unknown.push(unknown)
+            break
+        }
+        let has_equals = value.len() > 1 && value[1] == '='
+        let rest = if has_equals { value[2..] } else { value[1..] }
+        current = Match {
+            action: next.action
+            name: next.name.to_owned()
+            has_equals
+            value: if value.len() > 1 { .Some(rest.to_vec()) } else { .None }
+        }
+    }
+    for item in move found {
+        let (action, value) = item
+        p.act(action, value)?
+    }
+    end
+}
+
+priv fn ArgParser.see(mut p: ArgParser, action: Action) fails { Exit } {
+    p.seen.push(action)
+    if action.conflict() is .Some(other) && p.has_seen(other) {
+        fail action.error(std.bytes.of_str("not allowed with argument ${other.name()}"))
+    }
+}
+
+priv fn ArgParser.act(mut p: ArgParser, action: Action, move value: Vec<u8>) fails { Exit } {
+    let format: Option<Format> = .None
+    let jobs: u64 = 1
+    if action == .Format { format = parse_format(value)? }
+    if action == .Jobs {
+        jobs = parse_jobs(value) ?? fail action.error(b"expected a whole number above 0")
+    }
+    p.see(action)?
+    match action {
+        .Help => fail Exit.Help
+        .Version => fail Exit.Version
+        .Stdin => p.result.stdin = true
+        .ConfigFile => p.result.config_file = .Some(value)
+        .ConfigData => p.result.config_data = .Some(value)
+        .ListFiles => p.result.list_files = true
+        .Format => p.result.format = format
+        .Strict => p.result.strict = true
+        .NoWarnings => p.result.no_warnings = true
+        .Compat => p.result.compat = .Some(true)
+        .NoCompat => p.result.compat = .Some(false)
+        .Jobs => p.result.jobs = jobs
+        .Files => {}
+    }
+}
+
+/// `None` for `auto`.
+priv fn parse_format(value: [u8]) -> Option<Format> fails { Exit } {
+    match std.bytes.to_str(value) ?? "" {
+        "parsable" => .Some(.Parsable)
+        "standard" => .Some(.Standard)
+        "colored" => .Some(.Colored)
+        "github" => .Some(.Github)
+        "auto" => .None
+        _ => {
+            let problem = b"invalid choice: ".to_vec()
+            problem.push_bytes(repr(value))
+            problem.push_str(
+                " (choose from 'parsable', 'standard', 'colored', 'github', 'auto')")
+            fail Action.Format.error(problem)
+        }
+    }
+}
+
+/// A number that is too large counts as the largest possible.
+priv fn parse_jobs(value: [u8]) -> Option<u64> {
+    if value.is_empty() || !is_all_digits(value) { return .None }
+    let jobs: u64 = 0
+    for b in value {
+        jobs = std.u64.saturating_add(std.u64.saturating_mul(jobs, 10), (b - '0').to_u64())
+    }
+    if jobs > 0 { .Some(jobs) } else { .None }
+}
+

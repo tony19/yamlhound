@@ -1,0 +1,67 @@
+/// `document-end`, `document-start` and `empty-values`.
+namespace yamlhound
+
+@derive(Copy)
+pub struct DocumentEnd { present: bool }
+
+pub fn DocumentEnd.check(o: DocumentEnd, v: View, mut report: Report) {
+    let token = v.token()
+    if !o.present {
+        if token.kind == .DocumentEnd {
+            report.add_at(token.start, "found forbidden document end \"...\"")
+        }
+        return
+    }
+    let prev = v.prev_kind()
+    if prev == .DocumentEnd || prev == .StreamStart { return }
+    let missing = "missing document end \"...\""
+    if token.kind == .StreamEnd {
+        // The line before, which counts from 1.
+        report.add(token.start.line, 1, missing)
+    } else if token.kind == .DocumentStart && prev != .Directive {
+        report.add(token.start.line + 1, 1, missing)
+    }
+}
+
+@derive(Copy)
+pub struct DocumentStart { present: bool }
+
+pub fn DocumentStart.check(o: DocumentStart, v: View, mut report: Report) {
+    let token = v.token()
+    if !o.present {
+        if token.kind == .DocumentStart {
+            report.add_at(token.start, "found forbidden document start \"---\"")
+        }
+        return
+    }
+    let prev = v.prev_kind()
+    if prev != .StreamStart && prev != .DocumentEnd && prev != .Directive { return }
+    match token.kind {
+        .DocumentStart | .Directive | .StreamEnd => {}
+        _ => report.add(token.start.line + 1, 1, "missing document start \"---\"")
+    }
+}
+
+@derive(Copy)
+pub struct EmptyValues {
+    in_block_mappings: bool
+    in_flow_mappings: bool
+    in_block_sequences: bool
+}
+
+pub fn EmptyValues.check(o: EmptyValues, v: View, mut report: Report) {
+    let next = v.next_kind()
+    let ends_block = next == .Key || next == .BlockEnd
+    let place = (v.token().start.line + 1, v.token().end.col + 1)
+    if v.token().kind == .Value {
+        if ends_block && o.in_block_mappings {
+            report.add(place.0, place.1, "empty value in block mapping")
+        } else if (next == .FlowEntry || next == .FlowMappingEnd) && o.in_flow_mappings {
+            report.add(place.0, place.1, "empty value in flow mapping")
+        }
+    } else if v.token().kind == .BlockEntry && o.in_block_sequences {
+        if ends_block || next == .BlockEntry {
+            report.add(place.0, place.1, "empty value in block sequence")
+        }
+    }
+}

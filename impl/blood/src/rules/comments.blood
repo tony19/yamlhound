@@ -1,0 +1,42 @@
+/// `comments` and `comments-indentation`.
+namespace yamlhound
+
+@derive(Copy)
+pub struct Comments {
+    require_starting_space: bool
+    ignore_shebangs: bool
+    min_spaces_from_content: Int
+}
+
+pub fn Comments.check(o: Comments, c: Comment, mut report: Report) {
+    let min = o.min_spaces_from_content
+    if !min.is_unset() && c.is_inline() {
+        let spaces = distance(c.src, c.before.end.at(), c.pos)
+        if Wide.of(spaces) < min.value {
+            report.texts.push_str("too few spaces before comment: expected ")
+            min.push_to(mut report.texts)
+            report.finish(c.line, Wide.of(c.column.to_i64()))
+        }
+    }
+    if !o.require_starting_space { return }
+    let at = c.pos
+    while c.src.byte(at) == '#' { at += 1 }
+    match c.src.byte(at) {
+        ' ' | '\n' | '\r' | 0 => return
+        '!' => if o.ignore_shebangs && c.line == 1 && c.column == 1 { return }
+        _ => {}
+    }
+    report.add(c.line, c.column + (at - c.pos).to_u32(), "missing starting space in comment")
+}
+
+pub fn check_comment_indentation(c: Comment, mut report: Report) {
+    let is_first = c.before.kind == .StreamStart
+    if !is_first && c.before.end.line + 1 == c.line { return }
+    let next_indent = if c.after.kind == .StreamEnd { 0 } else { c.after.start.col }
+    let prev_indent = if is_first { next_indent } else { std.num.max(next_indent, c.indent_before) }
+    if c.previous is .Some((column, is_inline)) && !is_inline { prev_indent = column - 1 }
+    let indent = c.column - 1
+    if indent != prev_indent && indent != next_indent {
+        report.add(c.line, c.column, "comment not indented like content")
+    }
+}

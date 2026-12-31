@@ -1,0 +1,555 @@
+/// Checks one file: decides on the mode, runs the rules over tokens, comments and lines in the order
+/// in which yamllint does, and applies the comments that turn rules off.
+namespace yamlhound
+
+/// Returns the problems of a file in the order in which they are printed. `path` is in Python's form.
+pub fn lint(move data: Vec<u8>, encoding: Option<Encoding>, config: Config, path: [u8])
+    -> Report {
+    let bytes = decode(data, encoding) catch {
+        e => {
+            // It counts only if the whole line is good.
+            let end = std.bytes.find_byte(e.before, 0, e.before.len(), '\n')
+            if end < e.before.len() && is_disable_file(e.before[..end]) { return Report {} }
+            return only_problem_after(e.before, config.compat, "file is not valid ${e.encoding}")
+        }
+    }
+    let first_line = bytes[..std.bytes.find_byte(bytes, 0, bytes.len(), '\n')]
+    if is_disable_file(first_line) { return Report {} }
+    if first_forbidden(bytes, !config.compat) is .Some(at) {
+        return only_problem_after(bytes[..at], config.compat, unacceptable(char_at(bytes, at).code))
+    }
+    bytes.push(0)
+
+    let tokens = scan(Source.new(bytes, config.compat))
+    let error = check_syntax(tokens, config)
+    if may_be_compat(bytes, config, error) {
+        // A file that only passes with compat rules is linted with them (D1).
+        let compat = scan(Source.new(bytes, true))
+        if check_syntax(compat, config).is_none() {
+            tokens = compat
+            error = .None
+        }
+    }
+    if error is .Some(e) && e.kind == .Forbidden { return only_syntax_error(e) }
+    let linter = Linter.new(config, path)
+    linter.run(config, tokens)
+    if error is .Some(e) { linter.report.insert_syntax_error(e) }
+    linter.report
+}
+
+/// Whether a file with this error could still pass with compat rules.
+priv fn may_be_compat(bytes: [u8], config: Config, error: Option<SyntaxError>) -> bool {
+    if config.compat { return false }
+    let is_candidate = error is .Some(e) && e.kind != .Forbidden
+    is_candidate && first_forbidden(bytes[..bytes.len() - 1], false).is_none()
+}
+
+/// `^#\s*yamllint disable-file\s*$`
+priv fn is_disable_file(line: [u8]) -> bool {
+    if !std.bytes.starts_with(line, b"#") { return false }
+    let text = trim_start(line[1..])
+    let words = b"yamllint disable-file"
+    std.bytes.starts_with(text, words) && trim_start(text[words.len()..]).is_empty()
+}
+
+priv fn only_syntax_error(error: SyntaxError) -> Report {
+    let report = Report {}
+    report.insert_syntax_error(error)
+    report
+}
+
+/// The only problem of a file, at the place after `before` (D20).
+priv fn only_problem_after(before: [u8], compat: bool, move problem: str) -> Report {
+    let bytes = before.to_vec()
+    bytes.push(0)
+    let src = Source.new(bytes, compat)
+    let mark = Mark {}
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < before.len() {
+        let length = src.line_break(at)
+        at += std.num.max(length, 1)
+        if length > 0 {
+            mark.line += 1
+            start = at
+        }
+    }
+    for i in start..before.len() {
+        if !is_continuation(before[i]) && !src.at_bom(i) { mark.col += 1 }
+    }
+    only_syntax_error(SyntaxError.new(mark, problem))
+}
+
+/// What rules remember between tokens. Each rule is there at most once.
+struct States {
+    anchors: AnchorsState
+    indentation: IndentationState
+    key_duplicates: KeyDuplicatesState
+    key_ordering: KeyOrderingState
+    quoted_strings: QuotedStringsState = QuotedStringsState {}
+    truthy: TruthyState = TruthyState {}
+}
+
+struct Linter {
+    // The rules that apply to the file, as sets with a bit for each place in the config.
+
+    /// For each kind of token, the rules that look at such a token, or at the token after it.
+    rules_by_kind: [u32; 21] = [0; 21]
+    rules_by_kind_before: [u32; 21] = [0; 21]
+    comment_rules: u32 = 0
+    line_rules: u32 = 0
+    /// Those that look at more than the first line, the last line and empty lines.
+    all_line_rules: u32 = 0
+    states: States
+    /// The place of the `indentation` rule in the config.
+    indentation: u64 = std.u64.MAX
+    /// Sets of rules, see `RuleId.bit`.
+    enabled: u32 = 0
+    disabled: u32 = 0
+    disabled_for_line: u32 = 0
+    disabled_for_next_line: u32 = 0
+    report: Report = Report {}
+    /// Where the problems of the current line start. Comments can still turn them off.
+    line_start: u64 = 0
+}
+
+priv fn Linter.new(config: Config, path: [u8]) -> Linter {
+    let indentation = Indentation {
+        spaces: .None
+        indent_sequences: .Yes
+        check_multi_line_strings: false
+    }
+    let l = Linter {
+        states: States {
+            anchors: AnchorsState.new(config.hash_key)
+            indentation: IndentationState.new(indentation)
+            key_duplicates: KeyDuplicatesState.new(config.hash_key)
+            key_ordering: KeyOrderingState.new()
+        }
+    }
+    for i in 0..config.rules.len() {
+        if config.is_rule_ignored(config.rules[i], path) { continue }
+        l.enabled = l.enabled | config.rules[i].id.bit()
+        let bit: u32 = 1 << i.to_u32()
+        match config.rules[i].options {
+            .Comments(_) | .CommentsIndentation => l.comment_rules = l.comment_rules | bit
+            .EmptyLines(_) | .NewLineAtEndOfFile | .NewLines(_) => l.line_rules = l.line_rules | bit
+            .LineLength(_) | .TrailingSpaces => {
+                l.line_rules = l.line_rules | bit
+                l.all_line_rules = l.all_line_rules | bit
+            }
+            .Indentation(o) => {
+                l.states.indentation = IndentationState.new(o)
+                l.indentation = i
+                l.add_token_rule(i, config.rules[i].options)
+            }
+            _ => l.add_token_rule(i, config.rules[i].options)
+        }
+    }
+    l
+}
+
+priv fn Linter.add_token_rule(mut l: Linter, place: u64, options: Options) {
+    let bit: u32 = 1 << place.to_u32()
+    let (kinds, kinds_before) = token_kinds(options)
+    for kind in 0..l.rules_by_kind.len() {
+        if kinds >> kind.to_u32() & 1 == 1 { l.rules_by_kind[kind] = l.rules_by_kind[kind] | bit }
+        if kinds_before >> kind.to_u32() & 1 == 1 {
+            l.rules_by_kind_before[kind] = l.rules_by_kind_before[kind] | bit
+        }
+    }
+}
+
+/// The kinds of tokens that a rule looks at, and the kinds whose next token it looks at.
+priv fn token_kinds(options: Options) -> (u32, u32) {
+    let nothing: u32 = 0
+    let all: u32 = std.u32.MAX
+    let starts_and_ends = Kind.BlockMappingStart.bit() | Kind.BlockSequenceStart.bit()
+        | Kind.BlockEnd.bit() | Kind.FlowMappingStart.bit() | Kind.FlowSequenceStart.bit()
+        | Kind.FlowMappingEnd.bit() | Kind.FlowSequenceEnd.bit()
+    let document_edges = Kind.DocumentStart.bit() | Kind.DocumentEnd.bit()
+    match options {
+        .Anchors(o) => {
+            if o.forbid_unused { return (all, nothing) }
+            if !o.forbid_undeclared && !o.forbid_duplicated { return (nothing, nothing) }
+            (document_edges | Kind.Alias.bit() | Kind.Anchor.bit(), nothing)
+        }
+        .Braces(_) => (Kind.FlowMappingStart.bit() | Kind.FlowMappingEnd.bit(), nothing)
+        .Brackets(_) => (Kind.FlowSequenceStart.bit() | Kind.FlowSequenceEnd.bit(), nothing)
+        .Colons(_) => (Kind.Key.bit() | Kind.Value.bit(), nothing)
+        .Commas(_) => (Kind.FlowEntry.bit(), nothing)
+        .DocumentEnd(_) => (document_edges | Kind.StreamEnd.bit(), nothing)
+        .DocumentStart(o) => {
+            if !o.present { return (Kind.DocumentStart.bit(), nothing) }
+            (nothing, Kind.StreamStart.bit() | Kind.DocumentEnd.bit() | Kind.Directive.bit())
+        }
+        .EmptyValues(_) => (Kind.Value.bit() | Kind.BlockEntry.bit(), nothing)
+        .FloatValues(_) | .OctalValues(_) => (Kind.Scalar.bit(), nothing)
+        .Hyphens(_) => (Kind.BlockEntry.bit(), nothing)
+        .KeyDuplicates(_) | .KeyOrdering(_) => (starts_and_ends | Kind.Key.bit(), nothing)
+        .QuotedStrings(_) => {
+            let flow = Kind.FlowMappingStart.bit() | Kind.FlowSequenceStart.bit()
+                | Kind.FlowMappingEnd.bit() | Kind.FlowSequenceEnd.bit()
+            (flow | Kind.Scalar.bit(), nothing)
+        }
+        .Truthy(_) => (Kind.Scalar.bit() | Kind.DocumentEnd.bit() | Kind.Directive.bit(), nothing)
+        _ => (all, nothing)
+    }
+}
+
+priv fn check_syntax(scan: Scan, config: Config) -> Option<SyntaxError> {
+    let parser = Parser.new(scan, config.hash_key)
+    parser.check()
+}
+
+/// Goes through the tokens. A token needs the next two as well, so if there is an error after the last
+/// one, it stops earlier.
+priv fn Linter.run(mut l: Linter, config: Config, scan: Scan) {
+    let src = scan.src
+    let lines = Lines { src }
+    let tokens = scan.tokens.view_of()
+    let count = tokens.len()
+    if scan.error.is_some() { count = if count > 2 { count - 2 } else { 0 } }
+    let v = View { src, tokens, index: 0 }
+    for index in 0..count {
+        v.index = index
+        l.lines_before(config, v.token().start.line + 1, mut lines)
+        l.check_token(config, v)
+        if index + 1 < tokens.len() { l.check_comments(config, v, mut lines) }
+    }
+    l.lines_before(config, std.u32.MAX, mut lines)
+    // What is left comes after the last line, and yamllint forgets it.
+    l.report.problems.truncate(l.line_start)
+}
+
+/// Checks lines up to, but without, this one.
+@inline(always)
+priv fn Linter.lines_before(mut l: Linter, config: Config, number: u32, mut lines: Lines) {
+    if lines.number + 1 < number { l.check_lines(config, number, mut lines) }
+}
+
+@inline(never)
+priv fn Linter.check_lines(mut l: Linter, config: Config, number: u32, mut lines: Lines) {
+    while lines.next_before(number) is .Some(line) { l.check_line(config, line) }
+}
+
+/// Prepares for the problems of a rule.
+priv fn Report.start(mut r: Report, rule: Rule) {
+    r.rule = .Some(rule.id)
+    r.level = rule.level
+}
+
+/// Takes the first rule out of a set.
+@inline
+priv fn take_rule(mut rules: u32) -> u64 {
+    let first = rules.trailing_zeros().to_u64()
+    rules = rules & (rules - 1)
+    first
+}
+
+priv fn Linter.check_token(mut l: Linter, config: Config, v: View) {
+    let rules = l.rules_by_kind[v.token().kind.index()] | l.rules_by_kind_before[v.prev_kind().index()]
+    while rules != 0 {
+        let i = take_rule(mut rules)
+        l.report.start(config.rules[i])
+        let count = l.report.problems.len()
+        // Every token goes through `indentation`, so that is worth a check of its own.
+        let is_done = if i == l.indentation {
+            try l.states.indentation.check(v, mut l.report)
+        } else {
+            try l.states.check(config.rules[i].options, v, mut l.report)
+        }
+        if is_done.is_err() { l.report.problems.truncate(count) }
+    }
+}
+
+priv fn States.check(mut s: States, options: Options, v: View, mut report: Report)
+    fails { Crash } {
+    match options {
+        .Anchors(o) => s.anchors.check(o, v, mut report)
+        .Braces(o) => o.check(braces(), v, mut report)
+        .Brackets(o) => o.check(brackets(), v, mut report)
+        .Colons(o) => o.check(v, mut report)
+        .Commas(o) => o.check(v, mut report)
+        .DocumentEnd(o) => o.check(v, mut report)
+        .DocumentStart(o) => o.check(v, mut report)
+        .EmptyValues(o) => o.check(v, mut report)
+        .FloatValues(o) => o.check(v, mut report)
+        .Hyphens(o) => o.check(v, mut report)
+        .KeyDuplicates(o) => s.key_duplicates.check(o, v, mut report)
+        .KeyOrdering(o) => s.key_ordering.check(o, v, mut report)?
+        .OctalValues(o) => o.check(v, mut report)
+        .QuotedStrings(o) => s.quoted_strings.check(o, v, mut report)
+        .Truthy(o) => s.truthy.check(o, v, mut report)
+        _ => {}
+    }
+}
+
+priv fn Linter.check_line(mut l: Linter, config: Config, line: Line) {
+    let is_special = line.start == line.end || line.start == 0 || line.end + 1 >= line.src.bytes.len()
+    let rules = if is_special { l.line_rules } else { l.all_line_rules }
+    while rules != 0 {
+        let i = take_rule(mut rules)
+        l.report.start(config.rules[i])
+        match config.rules[i].options {
+            .EmptyLines(o) => o.check(line, mut l.report)
+            // It reports nothing if it crashes.
+            .LineLength(o) => o.check(line, mut l.report) ?? ()
+            .NewLineAtEndOfFile => check_new_line_at_end(line, mut l.report)
+            .NewLines(o) => o.check(line, mut l.report)
+            .TrailingSpaces => check_trailing_spaces(line, mut l.report)
+            _ => {}
+        }
+    }
+    // Everything about this line is known now.
+    let disabled = l.disabled | l.disabled_for_line
+    if disabled != 0 { l.report.drop_disabled(l.line_start, disabled) }
+    l.line_start = l.report.problems.len()
+    l.disabled_for_line = l.disabled_for_next_line
+    l.disabled_for_next_line = 0
+}
+
+/// Drops the problems of these rules, from a place on.
+priv fn Report.drop_disabled(mut r: Report, start: u64, disabled: u32) {
+    let kept = start
+    for i in start..r.problems.len() {
+        if r.problems[i].rule is .Some(rule) && rule.bit() & disabled != 0 { continue }
+        r.problems.swap(kept, i)
+        kept += 1
+    }
+    r.problems.truncate(kept)
+}
+
+/// Finds the comments between two tokens: one for each line with a `#`.
+priv fn Linter.check_comments(mut l: Linter, config: Config, v: View, mut lines: Lines) {
+    let src = v.src
+    let before = v.token()
+    let after = v.tokens[v.index + 1]
+    let is_inside_line = before.end.line == after.start.line && before.kind != .StreamStart
+        && after.kind != .StreamEnd
+    if is_inside_line { return }
+    let end = after.start.at()
+    let start = before.end.at()
+    if start >= end || std.bytes.find_byte(src.bytes, start, end, '#') == end { return }
+    let line = before.end.line + 1
+    let column = before.end.col + 1
+    let previous: Option<(u32, bool)> = .None
+    let indent_before: Option<u32> = .None
+    while start < end {
+        let line_end = std.bytes.find_byte(src.bytes, start, end, '\n')
+        let hash = std.bytes.find_byte(src.bytes, start, line_end, '#')
+        if hash < line_end {
+            if line > before.end.line + 1 && indent_before.is_none() {
+                indent_before = .Some(line_indent(src, before.start.at()))
+            }
+            let comment = Comment {
+                src
+                line
+                column: column + char_count(src.bytes[start..hash]).to_u32()
+                pos: hash
+                before
+                after
+                previous
+                indent_before: indent_before ?? 0
+            }
+            l.lines_before(config, line, mut lines)
+            l.check_comment(config, comment)
+            previous = .Some((comment.column, comment.is_inline()))
+        }
+        start = line_end + 1
+        line += 1
+        column = 1
+    }
+}
+
+priv fn Linter.check_comment(mut l: Linter, config: Config, comment: Comment) {
+    let rules = l.comment_rules
+    while rules != 0 {
+        let i = take_rule(mut rules)
+        l.report.start(config.rules[i])
+        match config.rules[i].options {
+            .Comments(o) => o.check(comment, mut l.report)
+            _ => check_comment_indentation(comment, mut l.report)
+        }
+    }
+    // The comment ends at `\n`, but searching for that here would take quadratic time in a file with
+    // only `\r`.
+    match directive(comment.src.text()[comment.pos..]) {
+        .Nothing => {}
+        .Disable(rules) => l.disabled = l.added(l.disabled, rules)
+        .Enable(rules) => l.disabled = l.disabled & ~(rules ?? std.u32.MAX)
+        .DisableLine(rules) => {
+            if comment.is_inline() {
+                l.disabled_for_line = l.added(l.disabled_for_line, rules)
+            } else {
+                l.disabled_for_next_line = l.added(l.disabled_for_next_line, rules)
+            }
+        }
+    }
+}
+
+/// Adds the rules, or all if none are named, to those that are disabled.
+priv fn Linter.added(l: Linter, disabled: u32, rules: Option<u32>) -> u32 {
+    if rules is .Some(set) { disabled | set & l.enabled } else { l.enabled }
+}
+
+/// The spaces at the start of the line, up to `\n`, that has `at` in it.
+priv fn line_indent(src: Source, at: u64) -> u32 {
+    let start = at
+    while start > 0 && src.byte(start - 1) != '\n' { start -= 1 }
+    let end = start
+    while src.byte(end) == ' ' { end += 1 }
+    (end - start).to_u32()
+}
+
+/// A comment for yamlhound, with the set of rules that it names, or `None` if it names none.
+@derive(Copy)
+priv enum Directive {
+    Nothing
+    Disable(Option<u32>)
+    Enable(Option<u32>)
+    DisableLine(Option<u32>)
+}
+
+/// Reads a comment like `# yamllint disable rule:colons rule:commas`, which ends at `\n` or the end
+/// of the text.
+priv fn directive(text: [u8]) -> Directive {
+    if !std.bytes.starts_with(text, b"# yamllint ") { return .Nothing }
+    let rest = text[11..]
+    let (word, has_line) = if std.bytes.starts_with(rest, b"disable-line") {
+        (12u64, true)
+    } else if std.bytes.starts_with(rest, b"disable") {
+        (7u64, false)
+    } else if std.bytes.starts_with(rest, b"enable") {
+        (6u64, false)
+    } else {
+        return .Nothing
+    }
+    let rules = rule_list(rest[word..]) ?? return .Nothing
+    if has_line { .DisableLine(rules) } else if word == 7 { .Disable(rules) } else { .Enable(rules) }
+}
+
+/// The names after a directive. The outer `None` means that something else is there too.
+priv fn rule_list(text: [u8]) -> Option<Option<u32>> {
+    let rules: Option<u32> = .None
+    let at: u64 = 0
+    while std.bytes.starts_with(text[at..], b" rule:") {
+        let start = at + 6
+        at = start
+        while at < text.len() {
+            let c = char_at(text, at)
+            if is_space_char(c.code) { break }
+            at += c.len
+        }
+        if at == start { return .None }
+        let bit: u32 = if rule_from_name(text[start..at]) is .Some(rule) { rule.bit() } else { 0 }
+        rules = .Some((rules ?? 0) | bit)
+    }
+    while at < text.len() && text[at] != '\n' {
+        let c = char_at(text, at)
+        if !is_space_char(c.code) { return .None }
+        at += c.len
+    }
+    .Some(rules)
+}
+
+/// Puts the syntax error before the first problem that isn't before it. That one is dropped, because
+/// it is probably about the same thing.
+priv fn Report.insert_syntax_error(mut r: Report, error: SyntaxError) {
+    r.rule = .None
+    r.level = .Error
+    r.texts.push_str("syntax error: ")
+    r.texts.push_str(error.problem)
+    r.texts.push_str(" (syntax)")
+    r.finish_at(Mark { line: error.line, col: error.col })
+    let last = r.problems.len() - 1
+    let problem = r.problems[last]
+    for i in 0..last {
+        let other = r.problems[i]
+        if other.line < problem.line || other.column < problem.column { continue }
+        r.problems[i] = problem
+        r.problems.truncate(last)
+        return
+    }
+}
+
+@derive(Copy)
+struct Lines {
+    src: Source
+    number: u32 = 0
+    /// Start of the next line, or `None` after the last one.
+    start: Option<u64> = .Some(0)
+}
+
+/// The next line, if its number is lower than `limit`.
+priv fn Lines.next_before(mut lines: Lines, limit: u32) -> Option<Line> from { lines } {
+    if lines.number + 1 >= limit { return .None }
+    let start = lines.start ?? return .None
+    lines.number += 1
+    let src = lines.src
+    let text_end = src.bytes.len() - 1
+    let end = std.bytes.find_byte(src.bytes, start, text_end, '\n')
+    lines.start = if end < text_end { .Some(end + 1) } else { .None }
+    if end < text_end && end > 0 && src.byte(end - 1) == '\r' { end -= 1 }
+    .Some(Line { src, number: lines.number, start, end })
+}
+
+/// Whether the rules find as much as they do when they see every token.
+priv fn same_with_all_kinds(text: str, config: Config) -> bool {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0)
+    let tokens = scan(Source.new(bytes, false))
+    let some = Linter.new(config, b"")
+    let all = Linter.new(config, b"")
+    let every_rule = std.u32.MAX >> (32 - config.rules.len().to_u32())
+    for i in 0..all.rules_by_kind.len() { all.rules_by_kind[i] = every_rule }
+    some.run(config, tokens)
+    all.run(config, tokens)
+    some.report.problems.len() == all.report.problems.len()
+}
+
+test "rules see every token that they check" {
+    let rules = [
+        "anchors: {forbid-unused-anchors: false}", "anchors: {forbid-unused-anchors: true}",
+        "anchors: {forbid-undeclared-aliases: false, forbid-duplicated-anchors: true}",
+        "braces: {min-spaces-inside: 1}", "brackets: {min-spaces-inside: 1}", "colons: enable",
+        "commas: enable", "document-end: enable", "document-end: {present: false}",
+        "document-start: enable", "document-start: {present: false}", "empty-values: enable",
+        "float-values: {forbid-nan: true, require-numeral-before-decimal: true}", "hyphens: enable",
+        "indentation: enable", "key-duplicates: enable", "key-ordering: enable",
+        "octal-values: enable", "quoted-strings: enable", "truthy: enable", "truthy: {check-keys: false}",
+    ]
+    let text = """
+        %YAML 1.1
+        ---
+        a:  [1,2 , .5, *b, &b 010, .nan]
+        a: {c: ,d: yes, ? on : 'x'}
+        -
+        ...
+        a
+        =
+        b: &c
+            -  "x"
+            -
+           -  |
+             text
+        =
+        %YAML 1.2
+        ---
+        on: no
+        ---
+        ? {y: 1,  y: 2}
+        : &d &d yes
+        *c : !!str yes
+        """
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    provide { std.os.Libc } {
+        for options in rules {
+            let config = Config.load(.Text(std.bytes.of_str("rules: {${options}}")), .None, key)
+                ?? { assert false; return }
+            for part in text.split("=\n") {
+                std.test.assert_msg(same_with_all_kinds(part, config), options)
+            }
+        }
+    }
+}

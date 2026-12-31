@@ -1,0 +1,9 @@
+/// A linter for YAML files: yamllint's rules on a port of PyYAML's scanner.
+Package {
+    name: "yamlhound"
+    version: "0.1.0"
+    src: "src"
+    entry: "yamlhound.main"
+    deps: [Dep { name: "regex", source: .Blood }]
+    ffi: Ffi {}
+}

@@ -1,0 +1,220 @@
+/// The value of a scalar, made from its source text when a rule needs it.
+namespace yamlhound
+
+/// The value is either in the source, or written to `scratch`.
+pub fn scalar_value(token: Token, src: Source, mut scratch: Vec<u8>) -> [u8] from { src, scratch } {
+    let quote: u64 = if token.style.is_quoted() { 1 } else { 0 }
+    let start = token.start.at() + quote
+    let end = token.end.at() - quote
+    if token.verbatim { return src.bytes[start..end] }
+    if token.empty { return src.bytes[..0] }
+    scratch.clear()
+    scratch.reserve(end - start)
+    let d = Decoder { src, at: start, end }
+    if token.style.is_quoted() {
+        d.quoted(token.style == .Double, mut scratch)
+    } else if token.style.is_block() {
+        d.block(token, mut scratch)
+    } else {
+        d.plain(mut scratch)
+    }
+    scratch[..]
+}
+
+/// Decodes the `%` escapes of a tag.
+pub fn unescape_uri(uri: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(uri.len())
+    let at: u64 = 0
+    while at < uri.len() {
+        if uri[at] == '%' && at + 2 < uri.len() {
+            out.push(hex_number(uri[at + 1..at + 3]).to_u8())
+            at += 3
+        } else {
+            out.push(uri[at])
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn hex_number(digits: [u8]) -> u32 {
+    let code: u32 = 0
+    for digit in digits { code = code << 4 | (hex_digit(digit) ?? 0) }
+    code
+}
+
+/// A line break stands for one of these: a newline, except for the last two.
+priv const NEWLINE: u32 = '\n'
+priv const LINE_SEPARATOR: u32 = 0x2028
+priv const PARAGRAPH_SEPARATOR: u32 = 0x2029
+
+@derive(Copy)
+struct Decoder {
+    priv src: Source
+    priv at: u64
+    priv end: u64
+}
+
+/// The next byte, or NUL at the end.
+priv fn Decoder.peek(d: Decoder) -> u8 { if d.at < d.end { d.src.byte(d.at) } else { 0 } }
+
+priv fn Decoder.at_blank(d: Decoder) -> bool { is_tab_or_space(d.peek()) }
+
+priv fn Decoder.at_break(d: Decoder) -> bool { d.at < d.end && d.src.line_break(d.at) > 0 }
+
+/// Before a character that isn't a line break.
+priv fn Decoder.at_text(d: Decoder) -> bool { d.at < d.end && d.src.line_break(d.at) == 0 }
+
+priv fn Decoder.copy_byte(mut d: Decoder, mut out: Vec<u8>) {
+    out.push(d.peek())
+    d.at += 1
+}
+
+/// Takes the line break that must be here.
+priv fn Decoder.take_break(mut d: Decoder) -> u32 {
+    let length = d.src.line_break(d.at)
+    let last = d.src.byte(d.at + 2)
+    d.at += length
+    if length < 3 { NEWLINE } else if last == 0xa8 { LINE_SEPARATOR } else { PARAGRAPH_SEPARATOR }
+}
+
+priv fn Decoder.skip_blanks(mut d: Decoder) {
+    while d.at_blank() { d.at += 1 }
+}
+
+/// White space inside a plain or quoted scalar. A single line break counts as a space, and of
+/// several the first is dropped.
+priv fn Decoder.fold(mut d: Decoder, mut out: Vec<u8>) {
+    let start = d.at
+    d.skip_blanks()
+    if !d.at_break() {
+        out.push_bytes(d.src.bytes[start..d.at])
+        return
+    }
+    let first = d.take_break()
+    if first != NEWLINE { push_char(mut out, first) }
+    if !d.more_breaks(mut out) && first == NEWLINE { out.push(' ') }
+}
+
+/// Copies the line breaks that follow. Returns whether there are any.
+priv fn Decoder.more_breaks(mut d: Decoder, mut out: Vec<u8>) -> bool {
+    let found = false
+    while true {
+        d.skip_blanks()
+        if !d.at_break() { break }
+        push_char(mut out, d.take_break())
+        found = true
+    }
+    found
+}
+
+priv fn Decoder.plain(mut d: Decoder, mut out: Vec<u8>) {
+    while d.at < d.end {
+        if d.at_blank() || d.at_break() { d.fold(mut out) } else { d.copy_byte(mut out) }
+    }
+}
+
+priv fn Decoder.quoted(mut d: Decoder, double: bool, mut out: Vec<u8>) {
+    while d.at < d.end {
+        let b = d.peek()
+        if b == '\'' && !double {
+            out.push('\'')
+            d.at += 2
+        } else if b == '\\' && double {
+            d.escape(mut out)
+        } else if d.at_blank() || d.at_break() {
+            d.fold(mut out)
+        } else {
+            d.copy_byte(mut out)
+        }
+    }
+}
+
+priv fn Decoder.escape(mut d: Decoder, mut out: Vec<u8>) {
+    d.at += 1
+    if d.at_break() {
+        let _ = d.take_break()
+        let _ = d.more_breaks(mut out)
+        return
+    }
+    let b = d.peek()
+    d.at += 1
+    let digits: u64 = match b {
+        'x' => 2
+        'u' => 4
+        'U' => 8
+        _ => 0
+    }
+    let code: u32 = match b {
+        '0' => 0
+        'a' => 7
+        'b' => 8
+        't' => 9
+        'n' => 10
+        'v' => 11
+        'f' => 12
+        'r' => 13
+        'e' => 27
+        'N' => 0x85
+        '_' => 0xa0
+        'L' => LINE_SEPARATOR
+        'P' => PARAGRAPH_SEPARATOR
+        'x' | 'u' | 'U' => hex_number(d.src.bytes[d.at..d.at + digits])
+        _ => b.to_u32()
+    }
+    d.at += digits
+    push_char(mut out, code)
+}
+
+/// Skips the line with the `|` or `>`. Returns its `+` or `-`, or 0.
+priv fn Decoder.block_header(mut d: Decoder) -> u8 {
+    let chomping: u8 = 0
+    while d.at_text() {
+        let b = d.peek()
+        // A comment may follow, which can have any characters.
+        if is_tab_or_space(b) || b == '#' { break }
+        if b == '+' || b == '-' { chomping = b }
+        d.at += 1
+    }
+    while d.at_text() { d.at += 1 }
+    if d.at_break() { let _ = d.take_break() }
+    chomping
+}
+
+priv fn Decoder.block(mut d: Decoder, token: Token, mut out: Vec<u8>) {
+    let chomping = d.block_header()
+    // The line break after the previous line, which waits until it is clear what it means.
+    let waiting: Option<u32> = .None
+    let previous_blank = true
+    let breaks: Vec<u8> = []
+    while true {
+        breaks.clear()
+        while true {
+            let spaces: u32 = 0
+            while spaces < token.indent && d.peek() == ' ' {
+                d.at += 1
+                spaces += 1
+            }
+            if !d.at_break() { break }
+            push_char(mut breaks, d.take_break())
+        }
+        if d.at >= d.end {
+            if chomping != '-' && waiting is .Some(c) { push_char(mut out, c) }
+            if chomping == '+' { out.push_bytes(breaks) }
+            return
+        }
+        let blank = d.at_blank()
+        if waiting is .Some(c) {
+            let is_folded = token.style == .Folded && c == NEWLINE && !previous_blank && !blank
+            if !is_folded {
+                push_char(mut out, c)
+            } else if breaks.is_empty() {
+                out.push(' ')
+            }
+        }
+        out.push_bytes(breaks)
+        while d.at_text() { d.copy_byte(mut out) }
+        waiting = if d.at_break() { .Some(d.take_break()) } else { .None }
+        previous_blank = blank
+    }
+}

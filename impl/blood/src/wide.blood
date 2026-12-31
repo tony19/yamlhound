@@ -1,0 +1,126 @@
+/// Integers in configs, which can be larger than an `i64`.
+namespace yamlhound
+
+/// `high * 10^18 + low`, where `low` is from 0 to 10^18 - 1. So comparing the halves in order
+/// compares the values.
+@derive(Copy, Eq, Ord)
+pub struct Wide {
+    priv high: i64
+    priv low: i64
+}
+
+priv const BASE: i64 = 1_000_000_000_000_000_000
+
+/// Larger numbers in a config are cut to this. Rules only compare numbers with counts, or add a few
+/// of them.
+priv const LIMIT: Wide = Wide { high: BASE, low: 0 }
+
+/// What `high` is cut to in a sum. Two of these can be added without overflow.
+priv const MAX_HIGH: i64 = 4 * BASE
+
+pub fn Wide.of(n: i64) -> Wide {
+    let high = n / BASE
+    let low = n % BASE
+    if low < 0 { Wide { high: high - 1, low: low + BASE } } else { Wide { high, low } }
+}
+
+pub fn Wide.add(a: Wide, b: Wide) -> Wide {
+    let high = a.high + b.high
+    let low = a.low + b.low
+    if low >= BASE {
+        low -= BASE
+        high += 1
+    }
+    Wide { high: std.num.clamp(high, -MAX_HIGH, MAX_HIGH), low }
+}
+
+pub fn Wide.negate(a: Wide) -> Wide {
+    if a.low == 0 { return Wide { high: -a.high, low: 0 } }
+    Wide { high: -a.high - 1, low: BASE - a.low }
+}
+
+pub fn Wide.sub(a: Wide, b: Wide) -> Wide { a.add(b.negate()) }
+
+/// `n * factor + more`, cut to the limit. The factor is a number base.
+pub fn Wide.times_plus(n: Wide, factor: u32, more: Wide) -> Wide {
+    let sum = more
+    let power = n
+    let left = factor
+    while left > 0 {
+        if left & 1 == 1 { sum = sum.add(power) }
+        power = power.add(power)
+        left = left >> 1
+    }
+    std.num.clamp(sum, LIMIT.negate(), LIMIT)
+}
+
+pub fn Wide.push_to(n: Wide, mut out: Vec<u8>) {
+    let size = n
+    if n.high < 0 {
+        out.push('-')
+        size = n.negate()
+    }
+    if size.high == 0 {
+        out.push_i64(size.low)
+        return
+    }
+    out.push_i64(size.high)
+    // 18 digits, with a 1 before them to keep the zeros.
+    let low: Vec<u8> = []
+    low.push_i64(BASE + size.low)
+    out.push_bytes(low[1..])
+}
+
+/// An integer in a config. Python also takes `true` and `false` for one, and prints them as such.
+@derive(Copy)
+pub struct Int {
+    value: Wide
+    is_bool: bool = false
+}
+
+pub fn Int.of(n: i64) -> Int { Int { value: Wide.of(n) } }
+
+/// Whether it is -1, which means that there is no limit.
+pub fn Int.is_unset(n: Int) -> bool { n.value == Wide.of(-1) }
+
+pub fn Int.push_to(n: Int, mut out: Vec<u8>) {
+    if !n.is_bool {
+        n.value.push_to(mut out)
+    } else {
+        out.push_str(if n.value == Wide.of(0) { "False" } else { "True" })
+    }
+}
+
+priv fn prints_as(n: Wide, text: str) -> bool {
+    let out: Vec<u8> = []
+    n.push_to(mut out)
+    std.bytes.eq(out, text)
+}
+
+test "wide numbers" {
+    let n = Wide.of(9_223_372_036_854_775_807)
+    assert prints_as(n, "9223372036854775807")
+    assert prints_as(n.add(n), "18446744073709551614")
+    assert prints_as(n.negate().sub(n), "-18446744073709551614")
+    assert n.sub(n) == Wide.of(0) && Wide.of(-1).add(Wide.of(1)) == Wide.of(0)
+    assert Wide.of(-5) < Wide.of(-4) && Wide.of(-1) < Wide.of(0) && n < n.add(Wide.of(1))
+    assert prints_as(Wide.of(-9_223_372_036_854_775_808), "-9223372036854775808")
+    assert prints_as(Wide.of(BASE), "1000000000000000000")
+}
+
+test "wide products" {
+    assert Wide.of(7).times_plus(60, Wide.of(5)) == Wide.of(425)
+    assert Wide.of(-7).times_plus(60, Wide.of(5)) == Wide.of(-415)
+    let n = Wide.of(1)
+    for _ in 0..35 { n = n.times_plus(10, Wide.of(0)) }
+    assert prints_as(n, "1${std.text.repeat("0", 35)}")
+    for _ in 0..5 { n = n.times_plus(16, Wide.of(1)) }
+    assert n == LIMIT && n.negate().times_plus(60, LIMIT) == LIMIT.negate()
+}
+
+test "integers print like Python's" {
+    let out: Vec<u8> = []
+    for value in [Wide.of(1), Wide.of(0)] { Int { value, is_bool: true }.push_to(mut out) }
+    Int.of(-1).push_to(mut out)
+    assert std.bytes.eq(out, b"TrueFalse-1") && Int.of(-1).is_unset()
+}

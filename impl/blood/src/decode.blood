@@ -1,0 +1,176 @@
+/// From the bytes of a file to UTF-8 text, choosing the encoding as yamllint does.
+namespace yamlhound
+
+@derive(Copy, Eq)
+pub enum Encoding {
+    Utf8
+    /// Without the byte order mark that may come first.
+    Utf8Sig
+    /// The byte order mark decides, or else it is little-endian.
+    Utf16
+    Utf16Le
+    Utf16Be
+    Utf32
+    Utf32Le
+    Utf32Be
+}
+
+/// Text that ends in the middle because the rest can't be decoded.
+pub struct Undecodable {
+    before: Vec<u8>
+    encoding: str
+}
+
+/// A value of `YAMLLINT_FILE_ENCODING` (D25).
+pub fn Encoding.from_name(name: [u8]) -> Option<Encoding> {
+    let key: Vec<u8> = []
+    for b in name { key.push(if b == '-' { '_' } else { std.text.ascii_lower(b) }) }
+    match key.to_str() ?? "" {
+        "utf_8" | "utf8" => .Some(.Utf8)
+        "utf_8_sig" => .Some(.Utf8Sig)
+        "utf_16" | "utf16" => .Some(.Utf16)
+        "utf_16_le" | "utf_16le" => .Some(.Utf16Le)
+        "utf_16_be" | "utf_16be" => .Some(.Utf16Be)
+        "utf_32" | "utf32" => .Some(.Utf32)
+        "utf_32_le" | "utf_32le" => .Some(.Utf32Le)
+        "utf_32_be" | "utf_32be" => .Some(.Utf32Be)
+        _ => .None
+    }
+}
+
+priv fn detect(data: [u8]) -> Encoding {
+    let n = data.len()
+    if n >= 4 {
+        let zeros = (data[0] == 0, data[1] == 0, data[2] == 0, data[3] == 0)
+        if is_utf32_bom_be(data) || is_utf32_bom_le(data) { return .Utf32 }
+        if zeros.0 && zeros.1 && zeros.2 { return .Utf32Be }
+        if zeros.1 && zeros.2 && zeros.3 { return .Utf32Le }
+    }
+    if n >= 2 {
+        if is_utf16_bom_be(data) || is_utf16_bom_le(data) { return .Utf16 }
+        if data[0] == 0 { return .Utf16Be }
+        if data[1] == 0 { return .Utf16Le }
+    }
+    if std.bytes.starts_with(data, BOM) { .Utf8Sig } else { .Utf8 }
+}
+
+priv fn is_utf16_bom_be(data: [u8]) -> bool { std.bytes.starts_with(data, b"\xfe\xff") }
+
+priv fn is_utf16_bom_le(data: [u8]) -> bool { std.bytes.starts_with(data, b"\xff\xfe") }
+
+priv fn is_utf32_bom_be(data: [u8]) -> bool { std.bytes.starts_with(data, b"\x00\x00\xfe\xff") }
+
+priv fn is_utf32_bom_le(data: [u8]) -> bool { std.bytes.starts_with(data, b"\xff\xfe\x00\x00") }
+
+pub fn decode(move data: Vec<u8>, encoding: Option<Encoding>) -> Vec<u8> fails { Undecodable } {
+    match encoding ?? detect(data) {
+        .Utf8 => from_utf8(move data, 0)?
+        .Utf8Sig => {
+            let start: u64 = if std.bytes.starts_with(data, BOM) { 3 } else { 0 }
+            from_utf8(move data, start)?
+        }
+        .Utf16 => {
+            if is_utf16_bom_be(data) { return from_utf16(data[2..], true)? }
+            from_utf16(if is_utf16_bom_le(data) { data[2..] } else { data[..] }, false)?
+        }
+        .Utf16Le => from_utf16(data, false)?
+        .Utf16Be => from_utf16(data, true)?
+        .Utf32 => {
+            if is_utf32_bom_be(data) { return from_utf32(data[4..], true)? }
+            from_utf32(if is_utf32_bom_le(data) { data[4..] } else { data[..] }, false)?
+        }
+        .Utf32Le => from_utf32(data, false)?
+        .Utf32Be => from_utf32(data, true)?
+    }
+}
+
+priv fn from_utf8(move data: Vec<u8>, start: u64) -> Vec<u8> fails { Undecodable } {
+    if start > 0 { data.drop_front(start) }
+    let valid = valid_length(data)
+    if valid == data.len() { return data }
+    data.truncate(valid)
+    fail Undecodable { before: data, encoding: "UTF-8" }
+}
+
+priv fn from_utf16(data: [u8], big: bool) -> Vec<u8> fails { Undecodable } {
+    let out = Vec.with_capacity<u8>(data.len())
+    let at: u64 = 0
+    while at + 2 <= data.len() {
+        let unit = load_u16(data, at, big)
+        at += 2
+        if unit < 0xd800 || unit > 0xdfff {
+            push_char(mut out, unit)
+            continue
+        }
+        if unit > 0xdbff || at + 2 > data.len() { fail cut(move out, "UTF-16") }
+        let low = load_u16(data, at, big)
+        at += 2
+        if low < 0xdc00 || low > 0xdfff { fail cut(move out, "UTF-16") }
+        push_char(mut out, 0x1_0000 + (unit - 0xd800 << 10) + (low - 0xdc00))
+    }
+    if at < data.len() { fail cut(move out, "UTF-16") }
+    out
+}
+
+priv fn load_u16(data: [u8], at: u64, big: bool) -> u32 {
+    if big {
+        std.bytes.load_u16_be(data, at).to_u32()
+    } else {
+        std.bytes.load_u16_le(data, at).to_u32()
+    }
+}
+
+priv fn from_utf32(data: [u8], big: bool) -> Vec<u8> fails { Undecodable } {
+    let out = Vec.with_capacity<u8>(data.len())
+    let at: u64 = 0
+    while at + 4 <= data.len() {
+        let c = if big { std.bytes.load_u32_be(data, at) } else { std.bytes.load_u32_le(data, at) }
+        if c > 0x10_ffff || c >= 0xd800 && c <= 0xdfff { fail cut(move out, "UTF-32") }
+        push_char(mut out, c)
+        at += 4
+    }
+    if at < data.len() { fail cut(move out, "UTF-32") }
+    out
+}
+
+priv fn cut(move before: Vec<u8>, encoding: str) -> Undecodable {
+    if std.bytes.starts_with(before, BOM) { before.drop_front(3) }
+    Undecodable { before, encoding: encoding.clone() }
+}
+
+priv fn decoded(data: [u8]) -> str {
+    let text = decode(data.to_vec(), .None) catch {
+        bad => return "${bad.before.to_str() ?? "?"}!${bad.encoding}"
+    }
+    text.to_str() ?? "?"
+}
+
+test "detects encodings" {
+    assert decoded(b"a\n") == "a\n" && decoded(b"\xef\xbb\xbfa\n") == "a\n"
+    assert decoded(b"\xff\xfea\x00\n\x00") == "a\n" && decoded(b"\xfe\xff\x00a\x00\n") == "a\n"
+    assert decoded(b"a\x00\n\x00") == "a\n" && decoded(b"\x00a\x00\n") == "a\n"
+    assert decoded(b"\xff\xfe\x00\x00a\x00\x00\x00\n\x00\x00\x00") == "a\n"
+    assert decoded(b"\x00\x00\xfe\xff\x00\x00\x00a\x00\x00\x00\n") == "a\n"
+    assert decoded(b"a\x00\x00\x00\n\x00\x00\x00") == "a\n"
+    assert decoded(b"\x00\x00\x00a\x00\x00\x00\n") == "a\n"
+    assert decoded(b"") == "" && decoded(b"\x00") == "\0"
+    assert decoded(b"\xff\xfe=\xd8\x00\xde") == "😀"
+}
+
+test "text that can't be decoded" {
+    assert decoded(b"a\xe2\x80") == "a!UTF-8" && decoded(b"a\xed\xa0\x80") == "a!UTF-8"
+    assert decoded(b"a\x00\x00\xdcb\x00") == "a!UTF-16" && decoded(b"a\x00\x00\xd8") == "a!UTF-16"
+    assert decoded(b"a\x00b") == "a!UTF-16"
+    // The second half of a pair, twice.
+    assert decoded(b"a\x00\x00\xdc\x00\xdc") == "a!UTF-16"
+    assert decoded(b"a\x00\x00\x00\x00\x00\x11\x00") == "a!UTF-32"
+    assert decoded(b"a\x00\x00\x00b") == "a!UTF-32"
+}
+
+test "encoding names" {
+    assert Encoding.from_name(b"UTF-16-le") is .Some(.Utf16Le)
+    assert Encoding.from_name(b"utf_8-SIG") is .Some(.Utf8Sig)
+    for bad in ["", "utf-7", "utf-8 ", "utf8-sig", "utf16le", "latin-1"] {
+        assert Encoding.from_name(bad).is_none()
+    }
+}

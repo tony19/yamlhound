@@ -1,0 +1,58 @@
+namespace yamlhound
+
+priv struct Scanned {
+    tokens: Vec<str>
+    failed: bool
+}
+
+/// The tokens as `name line:column-line:column`, and whether an error follows.
+priv fn scan_all(text: str, compat: bool) -> Scanned {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0)
+    let scanned = scan(Source.new(bytes, compat))
+    let tokens: Vec<str> = []
+    for t in scanned.tokens {
+        tokens.push("${t.kind.name()} ${t.start.line}:${t.start.col}-${t.end.line}:${t.end.col}")
+    }
+    Scanned { tokens, failed: scanned.error.is_some() }
+}
+
+test "positions count characters" {
+    let tokens = scan_all("\u{feff}é: \"😀\"\n- x", true).tokens
+    assert tokens[0] == "<stream start> 0:0-0:0"
+    assert tokens[1] == "<block mapping start> 0:0-0:0"
+    assert tokens[2] == "? 0:0-0:0"
+    assert tokens[3] == "<scalar> 0:0-0:1"
+    assert tokens[4] == ": 0:1-0:2"
+    assert tokens[5] == "<scalar> 0:3-0:6"
+}
+
+test "line separators" {
+    let text = "\"a\u{2028}b\" "
+    assert scan_all(text, true).tokens.contains("<scalar> 0:0-1:2")
+    assert scan_all(text, false).tokens.contains("<scalar> 0:0-0:5")
+    assert scan_all("'a\rb' ", false).tokens.contains("<scalar> 0:0-1:2")
+}
+
+test "possible keys are held back" {
+    // `[` might be a key, so the error in it comes before it.
+    let scanned = scan_all("- [\n\tfoo]", true)
+    assert scanned.tokens.len() == 3 && scanned.failed
+}
+
+test "key length" {
+    for compat in [false, true] {
+        assert !scan_all("${std.text.repeat("é", 1024)}: b", compat).failed
+        assert scan_all("${std.text.repeat("é", 1025)}: b", compat).failed
+    }
+}
+
+test "long keys leave no placeholders" {
+    let n: u64 = 5000
+    let text = "${std.text.repeat("{", n)}a${std.text.repeat("}: b", n - 1)}}"
+    let scanned = scan_all(text, false)
+    // Stream start and end, a scalar in the middle, and 5 for each level.
+    assert !scanned.failed && scanned.tokens.len() == 5 * n
+    let keys = scanned.tokens.count { t => t.starts_with("?") }
+    assert keys == n - 1
+}

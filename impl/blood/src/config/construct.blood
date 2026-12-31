@@ -1,0 +1,397 @@
+/// Makes values from the nodes of a config file: PyYAML's constructor.
+namespace yamlhound
+
+/// How many mappings can be merged into each other in a chain.
+priv const MAX_MERGE_DEPTH: u64 = 490
+priv const MAX_BASE60_PLACES: u64 = 1000
+/// From 60 to this power, Python can't convert the factor to a float.
+priv const MAX_FLOAT_PLACES: u64 = 174
+
+struct Constructor {
+    nodes: Vec<ConfigNode>
+    /// Collections that are still empty, as node and value. PyYAML fills them level by level, so that
+    /// decides which error comes first.
+    later: Vec<(u64, u64)> = []
+    /// For each node, the last mapping that got it as a key from a merge.
+    merged_into: Vec<Option<u64>>
+    hash_key: std.crypto.SipKey
+}
+
+pub fn construct(move nodes: Vec<ConfigNode>, root: u64, mut values: Values) -> u64
+    fails { LoadError } {
+    let merged_into: Vec<Option<u64>> = Vec.filled(nodes.len(), .None)
+    let c = Constructor { nodes, merged_into, hash_key: values.hash_key }
+    let result = c.object(root, mut values)?
+    let done: u64 = 0
+    while done < c.later.len() {
+        let (node, id) = c.later[done]
+        done += 1
+        c.fill(node, id, mut values)?
+    }
+    result
+}
+
+/// The value of a node.
+priv fn Constructor.object(mut c: Constructor, id: u64, mut values: Values) -> u64
+    fails { LoadError } {
+    if c.nodes[id].value is .Some(value) { return value }
+    let start = c.nodes[id].start
+    if c.nodes[id].tag is .Map {
+        let value = values.add_dict()
+        c.nodes[id].value = .Some(value)
+        c.later.push((id, value))
+        return value
+    }
+    let is_filled_later = false
+    let data: Data = match c.nodes[id].tag {
+        .Pairs | .Seq => {
+            is_filled_later = true
+            .List([])
+        }
+        .Map | .Set => {
+            is_filled_later = true
+            .Set
+        }
+        .Unknown(tag) => fail no_constructor(start, tag)
+        .Binary => {
+            if !is_base64(c.scalar(id)?) { fail LoadError.InvalidValue }
+            .Other
+        }
+        .Implicit(.Merge) => fail no_constructor(start, b"tag:yaml.org,2002:merge")
+        .Implicit(.Value) => fail no_constructor(start, b"tag:yaml.org,2002:value")
+        .Implicit(.Yaml) => fail no_constructor(start, b"tag:yaml.org,2002:yaml")
+        .Implicit(tag) => scalar_data(c.scalar(id)?, tag, start)?
+    }
+    let value = values.add(data)
+    c.nodes[id].value = .Some(value)
+    if is_filled_later { c.later.push((id, value)) }
+    value
+}
+
+priv fn no_constructor(start: Mark, tag: [u8]) -> LoadError {
+    problem_about(start, "could not determine a constructor for the tag ", tag)
+}
+
+/// The text of a scalar, or of the value for the key `=` in a mapping.
+priv fn Constructor.scalar(c: Constructor, first: u64) -> [u8] from { c } fails { LoadError } {
+    let id = first
+    for _ in 0..c.nodes.len() + 1 {
+        let next: Option<u64> = .None
+        match c.nodes[id].content {
+            .Scalar(text) => return text[..]
+            .Sequence(_) => {}
+            .Mapping(items) => {
+                for item in items {
+                    if !c.nodes[item.key].tag.is_implicit(.Value) { continue }
+                    next = .Some(item.value)
+                    break
+                }
+            }
+        }
+        let .Some(value) = next else {
+            let kind = c.nodes[id].kind()
+            fail problem_at(c.nodes[id].start, "expected a scalar node, but found ${kind}")
+        }
+        id = value
+    }
+    // It contains itself.
+    fail LoadError.InvalidValue
+}
+
+priv fn Constructor.wrong_kind(c: Constructor, id: u64, expected: str) -> LoadError {
+    let kind = c.nodes[id].kind()
+    problem_at(c.nodes[id].start, "expected ${expected}, but found ${kind}")
+}
+
+priv fn Constructor.pairs(c: Constructor, id: u64) -> Option<Vec<Pair>> {
+    match c.nodes[id].content {
+        .Mapping(items) => .Some(items.clone())
+        _ => .None
+    }
+}
+
+priv fn Constructor.items(c: Constructor, id: u64) -> Option<Vec<u64>> {
+    match c.nodes[id].content {
+        .Sequence(items) => .Some(items.clone())
+        _ => .None
+    }
+}
+
+priv fn Constructor.fill(mut c: Constructor, id: u64, value: u64, mut values: Values)
+    fails { LoadError } {
+    match c.nodes[id].tag {
+        .Pairs => c.fill_pairs(id, value, mut values)?
+        .Seq => {
+            let .Some(items) = c.items(id) else { fail c.wrong_kind(id, "a sequence node") }
+            let ids: Vec<u64> = []
+            for item in items { ids.push(c.object(item, mut values)?) }
+            values.all[value] = .List(ids)
+        }
+        _ => c.fill_mapping(id, value, mut values)?
+    }
+}
+
+/// `!!omap` and `!!pairs`: a list of mappings with one key each.
+priv fn Constructor.fill_pairs(mut c: Constructor, id: u64, value: u64, mut values: Values)
+    fails { LoadError } {
+    let .Some(items) = c.items(id) else { fail c.wrong_kind(id, "a sequence") }
+    let pairs: Vec<u64> = []
+    for item in items {
+        let .Some(entries) = c.pairs(item) else { fail c.wrong_kind(item, "a mapping of length 1") }
+        if entries.len() != 1 {
+            let count = entries.len()
+            let problem = "expected a single mapping item, but found ${count} items"
+            fail problem_at(c.nodes[item].start, problem)
+        }
+        let _ = c.object(entries[0].key, mut values)?
+        let _ = c.object(entries[0].value, mut values)?
+        pairs.push(values.add(.Other))
+    }
+    values.all[value] = .List(pairs)
+}
+
+priv fn Constructor.fill_mapping(mut c: Constructor, id: u64, value: u64, mut values: Values)
+    fails { LoadError } {
+    if c.nodes[id].content is .Mapping(_) { c.flatten(id)? }
+    let .Some(items) = c.pairs(id) else { fail c.wrong_kind(id, "a mapping node") }
+    for item in items {
+        let key = c.object(item.key, mut values)?
+        if values.all[key] is .List(_) | .Dict(_) | .Set {
+            fail problem_at(c.nodes[item.key].start, "found unhashable key")
+        }
+        let item_value = c.object(item.value, mut values)?
+        let text: Option<Vec<u8>> = .None
+        if values.str(key) is .Some(own) { text = .Some(own.to_vec()) }
+        values.set(value, text, item_value)
+    }
+}
+
+/// Replaces the merge keys `<<` of a mapping, and makes `=` an ordinary key. The merge depth is
+/// limited, so this can call itself.
+priv fn Constructor.flatten(mut c: Constructor, id: u64) fails { LoadError } {
+    if c.merge_depth(id) > MAX_MERGE_DEPTH { fail LoadError.MergedTooDeeply }
+    let .Some(items) = c.pairs(id) else { return }
+    if c.nodes[id].is_flattened { return }
+    c.nodes[id].is_flattened = true
+    for item in items {
+        if c.nodes[item.key].tag.is_implicit(.Value) { c.nodes[item.key].tag = .Implicit(.Str) }
+    }
+    for item in items {
+        let is_merge = c.nodes[item.key].tag.is_implicit(.Merge)
+        if is_merge && !(c.nodes[item.key].content is .Scalar(_)) { fail LoadError.InvalidValue }
+    }
+    let merges = c.merge_values(items)
+    if merges.is_empty() { return }
+    let own: Vec<Pair> = []
+    for item in items {
+        if !c.nodes[item.key].tag.is_implicit(.Merge) { own.push(item) }
+    }
+    c.nodes[id].content = .Mapping(own.clone())
+
+    let all_sources: Vec<u64> = []
+    for value in merges {
+        let sources: Vec<u64> = match c.nodes[value].content {
+            .Mapping(_) => [value]
+            .Sequence(list) => {
+                let reversed = list.clone()
+                reversed.reverse()
+                reversed
+            }
+            .Scalar(_) => fail c.wrong_kind(value, "a mapping or list of mappings for merging")
+        }
+        for source in sources {
+            if !(c.nodes[source].content is .Mapping(_)) {
+                fail c.wrong_kind(source, "a mapping for merging")
+            }
+            c.flatten(source)?
+        }
+        all_sources.append_copy(sources)
+    }
+    let merged: Vec<Pair> = []
+    for source in all_sources {
+        for entry in c.pairs(source) ?? [] {
+            if c.merged_into[entry.key] == .Some(id) { continue }
+            c.merged_into[entry.key] = .Some(id)
+            merged.push(entry)
+        }
+    }
+    merged.append_copy(own)
+    c.nodes[id].content = .Mapping(merged)
+}
+
+/// The values of the merge keys. Of keys with the same text, only the last one counts.
+priv fn Constructor.merge_values(c: Constructor, items: [Pair]) -> Vec<u64> {
+    let values: Vec<u64> = []
+    let places = std.SecureMap.with_key<Vec<u8>, u64>(c.hash_key)
+    for item in items {
+        if !c.nodes[item.key].tag.is_implicit(.Merge) { continue }
+        // Other keys are an error anyway.
+        let .Scalar(text) = c.nodes[item.key].content else {
+            values.push(item.value)
+            continue
+        }
+        if places.index_of_slice_opt(text) is .Some(i) {
+            values[places.values_view()[i]] = item.value
+        } else {
+            places.insert(text.clone(), values.len())
+            values.push(item.value)
+        }
+    }
+    values
+}
+
+/// 0 without merge keys, or else 1 more than that of the deepest mapping that is merged, before any
+/// merging (D32). The largest number if a mapping merges itself. A chain can be long, so this doesn't
+/// call itself.
+priv fn Constructor.merge_depth(mut c: Constructor, id: u64) -> u64 {
+    let open: Vec<u64> = [id]
+    while !open.is_empty() {
+        let current = open[open.len() - 1]
+        match c.nodes[current].merge_depth {
+            .Known(_) => { let _ = open.try_pop() }
+            .Unknown => {
+                c.nodes[current].merge_depth = .Open
+                for inner in c.merged_mappings(current) ?? [] {
+                    if c.nodes[inner].merge_depth == .Unknown { open.push(inner) }
+                }
+            }
+            .Open => {
+                let depth: u64 = 0
+                if c.merged_mappings(current) is .Some(mappings) {
+                    for inner in mappings {
+                        // Otherwise it is still waiting for this one.
+                        let own = match c.nodes[inner].merge_depth {
+                            .Known(known) => known
+                            _ => std.u64.MAX
+                        }
+                        depth = std.num.max(depth, own)
+                    }
+                    if depth < std.u64.MAX { depth += 1 }
+                }
+                c.nodes[current].merge_depth = .Known(depth)
+                let _ = open.try_pop()
+            }
+        }
+    }
+    match c.nodes[id].merge_depth {
+        .Known(depth) => depth
+        _ => 0
+    }
+}
+
+/// The mappings that are merged into this one. `None` without a merge key.
+priv fn Constructor.merged_mappings(c: Constructor, id: u64) -> Option<Vec<u64>> {
+    let values = c.merge_values(c.pairs(id) ?? return .None)
+    if values.is_empty() { return .None }
+    let found: Vec<u64> = []
+    for value in values {
+        for item in c.items(value) ?? [value] {
+            if c.nodes[item].content is .Mapping(_) { found.push(item) }
+        }
+    }
+    .Some(found)
+}
+
+priv fn scalar_data(text: [u8], tag: Implicit, start: Mark) -> Data fails { LoadError } {
+    let number: Vec<u8> = []
+    if tag == .Int || tag == .Float {
+        for b in text {
+            if b != '_' { number.push(b) }
+        }
+    }
+    let digits = strip_sign(number)
+    let is_negative = !number.is_empty() && number[0] == '-'
+    match tag {
+        .Null => .Null
+        .Bool => {
+            let lower: Vec<u8> = []
+            for b in text { lower.push(std.text.ascii_lower(b)) }
+            match std.bytes.to_str(lower) ?? "" {
+                "yes" | "true" | "on" => .Bool(true)
+                "no" | "false" | "off" => .Bool(false)
+                _ => fail LoadError.InvalidValue
+            }
+        }
+        .Int => {
+            let n = int_value(digits, start)?
+            .Int(if is_negative { n.negate() } else { n })
+        }
+        .Float => {
+            let x = float_value(digits) ?? fail LoadError.InvalidValue
+            .Float(if is_negative { -x } else { x })
+        }
+        .Timestamp => {
+            if !is_valid_timestamp(without_last_newline(text)) { fail LoadError.InvalidValue }
+            .Other
+        }
+        _ => .Str(text.to_vec())
+    }
+}
+
+/// A number without a sign.
+priv fn int_value(digits: [u8], start: Mark) -> Wide fails { LoadError } {
+    let starts_with_0 = !digits.is_empty() && digits[0] == '0'
+    if starts_with_0 || std.bytes.count_byte(digits, ':') == 0 {
+        let base: u32 = if !starts_with_0 || digits.len() == 1 {
+            10
+        } else if digits[1] == 'b' {
+            2
+        } else if digits[1] == 'x' {
+            16
+        } else {
+            8
+        }
+        let rest = if base == 2 || base == 16 { digits[2..] } else { digits }
+        return parse_int(rest, base) ?? fail LoadError.InvalidValue
+    }
+    let parts = split_at_colons(digits)
+    if parts.len() > MAX_BASE60_PLACES {
+        fail problem_at(start, "exceeded maximum (${MAX_BASE60_PLACES}) places")
+    }
+    let sum = Wide.of(0)
+    for part in parts {
+        sum = sum.times_plus(60, parse_int(part, 10) ?? fail LoadError.InvalidValue)
+    }
+    sum
+}
+
+priv fn split_at_colons(text: [u8]) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = [[]]
+    for b in text {
+        if b == ':' { parts.push([]) } else { parts[parts.len() - 1].push(b) }
+    }
+    parts
+}
+
+priv fn float_value(digits: [u8]) -> Option<f64> {
+    if std.bytes.eq_ignore_ascii_case(digits, 0, digits.len(), ".inf") {
+        return .Some(std.f64.INFINITY)
+    }
+    if std.bytes.eq_ignore_ascii_case(digits, 0, digits.len(), ".nan") { return .Some(std.f64.NAN) }
+    let parts = split_at_colons(digits)
+    if parts.len() > MAX_FLOAT_PLACES { return .None }
+    let sum = 0.0
+    let factor = 1.0
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        sum += (parse_float(parts[i]) ?? return .None) * factor
+        factor *= 60.0
+    }
+    .Some(sum)
+}
+
+priv fn is_valid_timestamp(text: [u8]) -> bool {
+    let t = parse_timestamp(text) ?? return false
+    let is_leap_year = t.year % 4 == 0 && (t.year % 100 != 0 || t.year % 400 == 0)
+    let days: u32 = match t.month {
+        2 => if is_leap_year { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        _ => 0
+    }
+    if t.year == 0 || t.day == 0 || t.day > days { return false }
+    if t.time is .Some((h, m, s)) && (h > 23 || m > 59 || s > 59) { return false }
+    if t.offset is .Some((h, m)) && h * 60 + m >= 24 * 60 { return false }
+    true
+}

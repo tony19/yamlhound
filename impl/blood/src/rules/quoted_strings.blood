@@ -1,0 +1,161 @@
+/// `quoted-strings`.
+namespace yamlhound
+
+@derive(Copy, Eq, std.Name)
+pub enum QuoteType { Any, Single, Double, Consistent }
+
+@derive(Copy, Eq)
+pub enum Required {
+    Yes
+    No
+    OnlyWhenNeeded
+    /// `0`, `1` and the like: yamllint takes them, but then checks nothing.
+    Neither
+}
+
+pub struct QuotedStrings {
+    quote_type: QuoteType
+    required: Required
+    extra_required: Vec<Pattern>
+    extra_allowed: Vec<Pattern>
+    allow_quoted_quotes: bool
+    check_keys: bool
+}
+
+@derive(Copy)
+pub struct QuotedStringsState {
+    /// Below 0 after a stray `]` or `}`.
+    priv flow_level: i64 = 0
+    /// The style that `consistent` asks for: the first one that it is asked about.
+    priv style: Option<Style> = .None
+}
+
+pub fn QuotedStringsState.check(mut s: QuotedStringsState, o: QuotedStrings, v: View,
+    mut report: Report) {
+    let token = v.token()
+    match token.kind {
+        .FlowMappingStart | .FlowSequenceStart => s.flow_level += 1
+        .FlowMappingEnd | .FlowSequenceEnd => s.flow_level -= 1
+        _ => {}
+    }
+    if token.kind != .Scalar || token.style.is_block() { return }
+    let .Some(prev) = v.prev() else { return }
+    match prev.kind {
+        .BlockEntry | .FlowEntry | .FlowSequenceStart | .Value => {}
+        .Tag => if std.bytes.eq(prev.tag_handle(v.src.bytes), b"!!") { return }
+        .Key => if !o.check_keys { return }
+        _ => return
+    }
+    let scratch: Vec<u8> = []
+    let value = scalar_value(token, v.src, mut scratch)
+    let is_quoted = token.style.is_quoted()
+    let is_string = resolve(value) == .Str
+    if !is_quoted && !is_string || o.required == .Neither { return }
+
+    let is_redundant = is_quoted && is_string && o.required == .OnlyWhenNeeded
+        && !value.is_empty() && !s.needs_quotes(v, value)
+    if is_redundant {
+        if !matches_any(o.extra_required, value) && !matches_any(o.extra_allowed, value) {
+            report_quotes(o, v, " is redundantly quoted with ", mut report)
+        }
+    } else if !is_quoted && o.required != .Yes {
+        if matches_any(o.extra_required, value) {
+            report.texts.push_str(if prev.kind == .Key { "string key" } else { "string value" })
+            report.texts.push_str(" is not quoted")
+            report.finish_at(token.start)
+        }
+    } else if !is_quoted || !s.has_right_quotes(o, token.style, value) {
+        report_quotes(o, v, " is not quoted with ", mut report)
+    }
+}
+
+priv fn report_quotes(o: QuotedStrings, v: View, problem: str, mut report: Report) {
+    report.texts.push_str(if v.prev_kind() == .Key { "string key" } else { "string value" })
+    report.texts.push_str(problem)
+    report.texts.push_str(o.quote_type.name())
+    report.texts.push_str(" quotes")
+    report.finish_at(v.token().start)
+}
+
+priv fn matches_any(patterns: [Pattern], value: [u8]) -> bool {
+    patterns.any { pattern => pattern.is_match(value) }
+}
+
+priv fn QuotedStringsState.has_right_quotes(mut s: QuotedStringsState, o: QuotedStrings,
+    style: Style, value: [u8]) -> bool {
+    let matches_type = match o.quote_type {
+        .Any => true
+        .Single => style == .Single
+        .Double => style == .Double
+        .Consistent => {
+            let wanted = s.style ?? style
+            s.style = .Some(wanted)
+            wanted == style
+        }
+    }
+    let other_quote: u8 = if style == .Single { '"' } else { '\'' }
+    matches_type || o.allow_quoted_quotes && std.bytes.count_byte(value, other_quote) > 0
+}
+
+priv fn QuotedStringsState.needs_quotes(s: QuotedStringsState, v: View, value: [u8]) -> bool {
+    if !v.src.compat && has_special_space(value) { return true }
+    if s.flow_level > 0 && value.any({ b => is_flow_character(b) }) { return true }
+    // Special characters are assumed to come from an escape.
+    if v.token().style == .Double {
+        if first_forbidden(value, false).is_some() || has_escaped_line_break(v) { return true }
+    }
+    !is_plain(value, v.src.compat)
+}
+
+priv fn is_flow_character(b: u8) -> bool {
+    b == ',' || b == '[' || b == ']' || b == '{' || b == '}'
+}
+
+/// Characters that fixed mode takes literally, so that they are easy to miss without quotes.
+priv fn has_special_space(value: [u8]) -> bool {
+    let at: u64 = 0
+    while at < value.len() {
+        if value[at] < 0x80 {
+            if value[at] == '\t' { return true }
+            at += 1
+            continue
+        }
+        let c = char_at(value, at)
+        at += c.len
+        match c.code {
+            0x85 | 0x2028 | 0x2029 | 0xfeff => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn has_escaped_line_break(v: View) -> bool {
+    let token = v.token()
+    if token.start.line == token.end.line { return false }
+    let end = token.end.at() - 1
+    let at = token.start.at() + 1
+    while at < end {
+        at = std.bytes.find_byte(v.src.bytes, at, end, '\\')
+        if at >= end { break }
+        let rest = v.src.bytes[at + 1..end]
+        if std.bytes.starts_with(rest, b"\n") || std.bytes.starts_with(rest, b"\r\n") { return true }
+        at += 1
+    }
+    false
+}
+
+/// Whether the value would be the same without quotes.
+priv fn is_plain(value: [u8], compat: bool) -> bool {
+    let bytes = b"key: ".to_vec()
+    bytes.push_bytes(value)
+    bytes.push(0)
+    let scanned = scan(Source.new(bytes, compat))
+    // Before the value: stream start, mapping start, key, scalar, colon.
+    if scanned.tokens.len() < 7 { return false }
+    let scalar = scanned.tokens[5]
+    let after = scanned.tokens[6]
+    if !scalar.is_plain_scalar() || after.kind != .BlockEnd { return false }
+    let scratch: Vec<u8> = []
+    std.bytes.eq(scalar_value(scalar, scanned.src, mut scratch), value)
+}
