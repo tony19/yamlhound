@@ -211,6 +211,28 @@ def rules():
         'anchor': 'a: &a\n- &b\nb: &c\nb: 1\n',
         'both': 'a: &a !t\n- !t &b\nb: !t &c\nb: 1\n',
         'nested': 'x:\n  a: !t\n  - !t\n  b: !t\n  b: 1\ny: !t\ny: 1\n'})
+    # Fast paths that a port may get wrong: which keys and tokens an error
+    # hides, and where a plain text ends.
+    table('fast-scan', 'rules: {colons: enable, commas: enable}\n', {
+        'long-key-with-boms': f'"{"\ufeff" * 600}{"x" * 600}": 1\n',
+        'boms-before-error': '"\ufeff\ufeff": @\n',
+        'old-keys': '{\n[a:  1,  b:  2]  @\n',
+        'dropped-keys':
+            f'[a:  1,  b:  2,{" " * 990}[c,{" " * 100}d,@\n',
+        'unindented-keys': 'k:\n  {{{a\nb: 1}}: 1}\n'})
+    table('fast-scan', rule('truthy'), {
+        'space-before-nel': 'yes \x85\n', 'space-before-question': '[yes ?b]\n'})
+    table('fast-scan', rule('key-duplicates'), {
+        'escaped-keys': '"\\x61": {b: 1}\n"\\x61": 2\n'})
+    table('fast-scan', rule('indentation'), {
+        'only-escaped-break': 'a:\n - 1\n -\n        "\\\n  "\n'})
+    table('fast-scan', rule('anchors', forbid_undeclared_aliases=True,
+                            forbid_duplicated_anchors=True), {
+        'alias-after-end': '- &a 1\n...\n- *a\n',
+        'anchor-after-end': '- &a 1\n...\n- &a 1\n'})
+    many('fast-ignore/range', {'abc.yaml': BAD, 'a[b]c.yaml': BAD},
+         [*PARSABLE, 'abc.yaml', 'a[b]c.yaml'],
+         f'{COLONS}ignore: ["a[b]c.yaml"]\n')
     ordering = rule('key-ordering')
     anchors = rule('anchors', forbid_unused_anchors=True,
                    forbid_duplicated_anchors=True)
