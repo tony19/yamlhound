@@ -12,7 +12,7 @@ use crate::parser::{Event, EventKind, Parser};
 use crate::pathspec::PathSpec;
 use crate::resolver::{self, Implicit};
 use crate::scalar;
-use crate::scanner::{ErrorKind, Scanner, Source, SyntaxError};
+use crate::scanner::{ErrorKind, Scan, Source, SyntaxError, scan};
 use crate::text;
 use crate::token::Mark;
 
@@ -112,7 +112,7 @@ impl Values {
 
 /// Why a config can't be read, as the end of a message.
 pub enum LoadError {
-    Syntax(SyntaxError),
+    Syntax(Box<SyntaxError>),
     /// A character that YAML forbids.
     Forbidden(u32),
     NestedTooDeeply,
@@ -122,8 +122,8 @@ pub enum LoadError {
 
 type Result<T> = std::result::Result<T, LoadError>;
 
-impl From<SyntaxError> for LoadError {
-    fn from(error: SyntaxError) -> Self {
+impl From<Box<SyntaxError>> for LoadError {
+    fn from(error: Box<SyntaxError>) -> Self {
         match error.kind {
             ErrorKind::HugeNumber => LoadError::InvalidValue,
             _ => LoadError::Syntax(error),
@@ -148,9 +148,10 @@ pub fn load(bytes: &[u8], values: &mut Values) -> Result<Id> {
     if let Some((_, c)) = text::first_forbidden(src.text(), false) {
         return Err(LoadError::Forbidden(c));
     }
-    check_nesting(src)?;
+    let scan = scan(src);
+    check_nesting(&scan)?;
     let mut composer = Composer {
-        parser: Parser::new(Scanner::new(src)),
+        parser: Parser::new(&scan),
         src,
         nodes: Vec::new(),
         anchors: HashMap::new(),
@@ -171,8 +172,8 @@ pub fn load(bytes: &[u8], values: &mut Values) -> Result<Id> {
 }
 
 /// Syntax errors that come first are left for later.
-fn check_nesting(src: Source) -> Result<()> {
-    let mut parser = Parser::new(Scanner::new(src));
+fn check_nesting(scan: &Scan) -> Result<()> {
+    let mut parser = Parser::new(scan);
     let mut depth = 0;
     loop {
         match parser.next_event() {
@@ -265,8 +266,8 @@ struct Composer<'a> {
     anchors: HashMap<&'a [u8], NodeId>,
 }
 
-impl Composer<'_> {
-    fn next(&mut self) -> Result<Event> {
+impl<'a> Composer<'a> {
+    fn next(&mut self) -> Result<Event<'a>> {
         let end = Event {
             kind: EventKind::StreamEnd,
             start: Mark::default(),
@@ -293,7 +294,7 @@ impl Composer<'_> {
     }
 
     /// The nesting is limited, so this can call itself.
-    fn node(&mut self, event: Event) -> Result<NodeId> {
+    fn node(&mut self, event: Event<'a>) -> Result<NodeId> {
         let bytes = self.src.bytes;
         if event.kind == EventKind::Alias {
             let name = event.token.map_or(&b""[..], |token| token.name(bytes));
@@ -309,14 +310,14 @@ impl Composer<'_> {
 
         let tag = event
             .tag
-            .map(|tag| scalar::unescape_uri(&self.parser.full_tag(&tag)));
+            .map(|tag| scalar::unescape_uri(&self.parser.full_tag(tag)));
         let explicit = tag.filter(|tag| tag != b"!").map(Tag::from_text);
         let (default, content) = match event.kind {
             EventKind::SequenceStart => (Tag::Seq, Content::Sequence(Vec::new())),
             EventKind::MappingStart => (Tag::Map, Content::Mapping(Vec::new())),
             _ => {
                 let value = event.token.map_or(Vec::new(), |token| {
-                    scalar::value(&token, &self.src).into_owned()
+                    scalar::value(token, &self.src).into_owned()
                 });
                 let is_plain = event.token.is_none_or(|token| token.is_plain_scalar());
                 let implicit = if is_plain || event.tag.is_some() {

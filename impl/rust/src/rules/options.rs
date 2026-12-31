@@ -392,7 +392,7 @@ pub enum Options {
 
 /// A checker for one file, by what it looks at.
 pub enum Checker<'o> {
-    Token(Box<dyn TokenRule + 'o>),
+    Token(Box<dyn TokenRule<'o> + 'o>),
     Comment(Box<dyn CommentRule + 'o>),
     Line(Box<dyn LineRule + 'o>),
 }

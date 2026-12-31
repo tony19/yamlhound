@@ -1,9 +1,6 @@
 //! The output formats.
 
-use std::fmt::Display;
-use std::io::Write;
-
-use crate::rules::{Level, Problem};
+use crate::rules::{Level, Problem, Problems};
 use crate::text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,93 +11,151 @@ pub enum Format {
     Github,
 }
 
-/// Adds the problems of a file. `name` is in Python's form.
-pub fn write(out: &mut Vec<u8>, format: Format, name: &[u8], problems: &[&Problem]) {
-    if problems.is_empty() {
+/// Adds the problems of a file that are in `shown`. `name` is in Python's form.
+pub fn write(
+    out: &mut Vec<u8>,
+    format: Format,
+    name: &[u8],
+    problems: &Problems,
+    shown: &[&Problem],
+) {
+    if shown.is_empty() {
         return;
     }
+    let mut writer = Writer {
+        out,
+        name: Vec::new(),
+    };
+    text::push_output(&mut writer.name, name);
     match format {
         Format::Parsable => {}
-        Format::Standard => push_line(out, "", name, ""),
-        Format::Colored => push_line(out, "\x1b[4m", name, "\x1b[0m"),
-        Format::Github => push_line(out, "::group::", name, ""),
+        Format::Standard => writer.heading("", ""),
+        Format::Colored => writer.heading("\x1b[4m", "\x1b[0m"),
+        Format::Github => writer.heading("::group::", ""),
     }
-    for problem in problems {
-        write_problem(out, format, name, problem);
-        out.push(b'\n');
+    for problem in shown {
+        writer.problem(format, problem, problems.text(problem));
+        writer.push("\n");
     }
     match format {
         Format::Parsable => {}
-        Format::Github => push(out, "::endgroup::\n\n"),
-        _ => out.push(b'\n'),
+        Format::Github => writer.push("::endgroup::\n\n"),
+        _ => writer.push("\n"),
     }
 }
 
-fn push(out: &mut Vec<u8>, text: impl Display) {
-    // Writing to a vector can't fail.
-    let _ = write!(out, "{text}");
+struct Writer<'o> {
+    out: &'o mut Vec<u8>,
+    /// The name of the file as it is printed.
+    name: Vec<u8>,
 }
 
-fn push_line(out: &mut Vec<u8>, before: &str, name: &[u8], after: &str) {
-    push(out, before);
-    text::push_output(out, name);
-    push(out, after);
-    out.push(b'\n');
-}
+impl Writer<'_> {
+    fn push(&mut self, text: &str) {
+        self.out.extend(text.as_bytes());
+    }
 
-fn write_problem(out: &mut Vec<u8>, format: Format, name: &[u8], problem: &Problem) {
-    let (line, column) = (problem.line, problem.column);
-    let level = problem.level.name();
-    let rule = problem.rule.map(|rule| rule.name());
-    let start = out.len();
-    match format {
-        Format::Parsable => {
-            text::push_output(out, name);
-            push(out, format_args!(":{line}:{column}: [{level}] "));
-            text::push_output(out, &problem.text);
-            if let Some(rule) = rule {
-                push(out, format_args!(" ({rule})"));
+    fn name(&mut self) {
+        self.out.extend(&self.name);
+    }
+
+    fn number(&mut self, number: i128) {
+        // Much faster than the general way.
+        if let Ok(mut rest) = u64::try_from(number) {
+            let start = self.out.len();
+            loop {
+                self.out.push(b'0' + (rest % 10) as u8);
+                rest /= 10;
+                if rest == 0 {
+                    break;
+                }
             }
-        }
-        Format::Standard => {
-            push(out, format_args!("  {line}:{column}"));
-            pad(out, start + 12);
-            push(out, level);
-            pad(out, start + 21);
-            text::push_output(out, &problem.text);
-            if let Some(rule) = rule {
-                push(out, format_args!("  ({rule})"));
-            }
-        }
-        Format::Colored => {
-            let color = match problem.level {
-                Level::Warning => 33,
-                Level::Error => 31,
-            };
-            push(out, format_args!("  \x1b[2m{line}:{column}\x1b[0m"));
-            pad(out, start + 20);
-            push(out, format_args!("\x1b[{color}m{level}\x1b[0m"));
-            pad(out, start + 38);
-            text::push_output(out, &problem.text);
-            if let Some(rule) = rule {
-                push(out, format_args!("  \x1b[2m({rule})\x1b[0m"));
-            }
-        }
-        Format::Github => {
-            push(out, format_args!("::{level} file="));
-            text::push_output(out, name);
-            push(
-                out,
-                format_args!(",line={line},col={column}::{line}:{column} "),
-            );
-            if let Some(rule) = rule {
-                push(out, format_args!("[{rule}] "));
-            }
-            text::push_output(out, &problem.text);
+            self.out[start..].reverse();
+        } else {
+            self.push(&number.to_string());
         }
     }
-}
 
-fn pad(out: &mut Vec<u8>, length: usize) {
-    out.resize(out.len().max(length), b' ');
+    /// `line:column`
+    fn place(&mut self, problem: &Problem) {
+        self.number(problem.line.into());
+        self.push(":");
+        self.number(problem.column);
+    }
+
+    /// The name of the rule, if there is one.
+    fn rule(&mut self, before: &str, problem: &Problem, after: &str) {
+        if let Some(rule) = problem.rule {
+            self.push(before);
+            self.push(rule.name());
+            self.push(after);
+        }
+    }
+
+    fn pad(&mut self, length: usize) {
+        self.out.resize(self.out.len().max(length), b' ');
+    }
+
+    fn heading(&mut self, before: &str, after: &str) {
+        self.push(before);
+        self.name();
+        self.push(after);
+        self.push("\n");
+    }
+
+    fn problem(&mut self, format: Format, problem: &Problem, text: &[u8]) {
+        let level = problem.level.name();
+        let start = self.out.len();
+        match format {
+            Format::Parsable => {
+                self.name();
+                self.push(":");
+                self.place(problem);
+                self.push(": [");
+                self.push(level);
+                self.push("] ");
+                text::push_output(self.out, text);
+                self.rule(" (", problem, ")");
+            }
+            Format::Standard => {
+                self.push("  ");
+                self.place(problem);
+                self.pad(start + 12);
+                self.push(level);
+                self.pad(start + 21);
+                text::push_output(self.out, text);
+                self.rule("  (", problem, ")");
+            }
+            Format::Colored => {
+                self.push("  \x1b[2m");
+                self.place(problem);
+                self.push("\x1b[0m");
+                self.pad(start + 20);
+                self.push(match problem.level {
+                    Level::Warning => "\x1b[33m",
+                    Level::Error => "\x1b[31m",
+                });
+                self.push(level);
+                self.push("\x1b[0m");
+                self.pad(start + 38);
+                text::push_output(self.out, text);
+                self.rule("  \x1b[2m(", problem, ")\x1b[0m");
+            }
+            Format::Github => {
+                self.push("::");
+                self.push(level);
+                self.push(" file=");
+                self.name();
+                self.push(",line=");
+                self.number(problem.line.into());
+                self.push(",col=");
+                self.number(problem.column);
+                self.push("::");
+                self.place(problem);
+                self.push(" ");
+                self.rule("[", problem, "] ");
+                text::push_output(self.out, text);
+            }
+        }
+    }
 }

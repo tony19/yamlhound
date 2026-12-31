@@ -1,25 +1,30 @@
 //! `document-end`, `document-start` and `empty-values`.
 
 use super::{Outcome, Report, TokenRule, View};
-use crate::token::Kind;
+use crate::token::{Kind, Kinds};
 
 #[derive(Clone, Debug)]
 pub struct DocumentEnd {
     pub present: bool,
 }
 
-impl TokenRule for &DocumentEnd {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
+impl<'a> TokenRule<'a> for &DocumentEnd {
+    fn kinds(&self) -> Kinds {
+        Kinds::of(&[Kind::StreamEnd, Kind::DocumentStart, Kind::DocumentEnd])
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
         const MISSING: &str = "missing document end \"...\"";
-        let token = &view.token;
+        let token = view.token;
         if self.present {
-            let after_end = view.prev_is(&[Kind::DocumentEnd, Kind::StreamStart]);
+            let after_end =
+                view.prev_is(const { Kinds::of(&[Kind::DocumentEnd, Kind::StreamStart]) });
             if token.kind == Kind::StreamEnd && !after_end {
                 // The line before, which counts from 1.
                 report.add(token.start.line, 1, MISSING);
             } else if token.kind == Kind::DocumentStart
                 && !after_end
-                && !view.prev_is(&[Kind::Directive])
+                && !view.prev_is(const { Kinds::of(&[Kind::Directive]) })
             {
                 report.add(token.start.line + 1, 1, MISSING);
             }
@@ -35,20 +40,32 @@ pub struct DocumentStart {
     pub present: bool,
 }
 
-impl TokenRule for &DocumentStart {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
-        let token = &view.token;
+impl<'a> TokenRule<'a> for &DocumentStart {
+    fn kinds(&self) -> Kinds {
         if self.present {
-            if view.prev_is(&[Kind::StreamStart, Kind::DocumentEnd, Kind::Directive])
-                && !matches!(
-                    token.kind,
-                    Kind::DocumentStart | Kind::Directive | Kind::StreamEnd
-                )
-            {
-                report.add(token.start.line + 1, 1, "missing document start \"---\"");
-            }
-        } else if token.kind == Kind::DocumentStart {
+            Kinds::NONE
+        } else {
+            Kinds::of(&[Kind::DocumentStart])
+        }
+    }
+
+    fn kinds_before(&self) -> Kinds {
+        if self.present {
+            Kinds::of(&[Kind::StreamStart, Kind::DocumentEnd, Kind::Directive])
+        } else {
+            Kinds::NONE
+        }
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
+        let token = view.token;
+        if !self.present {
             report.add_at(token.start, "found forbidden document start \"---\"");
+        } else if !matches!(
+            token.kind,
+            Kind::DocumentStart | Kind::Directive | Kind::StreamEnd
+        ) {
+            report.add(token.start.line + 1, 1, "missing document start \"---\"");
         }
         Ok(())
     }
@@ -61,8 +78,12 @@ pub struct EmptyValues {
     pub in_block_sequences: bool,
 }
 
-impl TokenRule for &EmptyValues {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
+impl<'a> TokenRule<'a> for &EmptyValues {
+    fn kinds(&self) -> Kinds {
+        Kinds::of(&[Kind::Value, Kind::BlockEntry])
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
         let Some(next) = view.next else {
             return Ok(());
         };
@@ -80,7 +101,7 @@ impl TokenRule for &EmptyValues {
             }
             _ => return Ok(()),
         };
-        let token = &view.token;
+        let token = view.token;
         report.add(token.start.line + 1, token.end.col + 1, text);
         Ok(())
     }

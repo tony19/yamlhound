@@ -14,11 +14,13 @@ mod values;
 
 use std::borrow::Cow;
 use std::fmt;
+use std::io::Write;
+use std::ops::Range;
 
 use crate::scalar;
 use crate::scanner::Source;
 use crate::text;
-use crate::token::{Kind, Mark, Token};
+use crate::token::{Kind, Kinds, Mark, Token};
 
 pub use options::{
     Checker, Options, PATTERN_OPTIONS, Value, defaults, unsupported_pattern, validate,
@@ -114,7 +116,11 @@ impl fmt::Display for Int {
         match (self.is_bool, self.value) {
             (true, 0) => f.write_str("False"),
             (true, _) => f.write_str("True"),
-            (false, value) => value.fmt(f),
+            // Small numbers are much faster to print.
+            (false, value) => match i64::try_from(value) {
+                Ok(value) => value.fmt(f),
+                Err(_) => value.fmt(f),
+            },
         }
     }
 }
@@ -124,59 +130,97 @@ pub struct Problem {
     pub line: u32,
     pub column: i128,
     pub level: Level,
-    pub text: Cow<'static, [u8]>,
+    pub text: Text,
     /// `None` for syntax errors.
     pub rule: Option<RuleId>,
 }
 
+/// What a problem says.
+#[derive(Clone, Debug)]
+pub enum Text {
+    Static(&'static str),
+    /// A part of `Problems::texts`.
+    Made(Range<usize>),
+}
+
+/// The problems of a file.
+#[derive(Default)]
+pub struct Problems {
+    pub list: Vec<Problem>,
+    /// Texts that contain a number or a name, one after the other.
+    texts: Vec<u8>,
+}
+
+impl Problems {
+    pub fn text(&self, problem: &Problem) -> &[u8] {
+        match &problem.text {
+            Text::Static(text) => text.as_bytes(),
+            Text::Made(range) => &self.texts[range.clone()],
+        }
+    }
+
+    pub fn make_text(&mut self, message: impl Message) -> Text {
+        message.write(&mut self.texts)
+    }
+}
+
+/// Something that can become the text of a problem.
+pub trait Message {
+    fn write(self, texts: &mut Vec<u8>) -> Text;
+}
+
+impl Message for &'static str {
+    fn write(self, _: &mut Vec<u8>) -> Text {
+        Text::Static(self)
+    }
+}
+
+impl Message for fmt::Arguments<'_> {
+    fn write(self, texts: &mut Vec<u8>) -> Text {
+        let start = texts.len();
+        // Writing to a vector can't fail.
+        let _ = texts.write_fmt(self);
+        Text::Made(start..texts.len())
+    }
+}
+
+impl<const N: usize> Message for [&[u8]; N] {
+    fn write(self, texts: &mut Vec<u8>) -> Text {
+        let start = texts.len();
+        self.iter().for_each(|part| texts.extend(*part));
+        Text::Made(start..texts.len())
+    }
+}
+
 /// Collects the problems that a rule finds.
 pub struct Report<'p> {
-    pub problems: &'p mut Vec<Problem>,
+    pub problems: &'p mut Problems,
     pub rule: RuleId,
     pub level: Level,
 }
 
 impl Report<'_> {
     /// `line` and `column` count from 1.
-    pub fn add(&mut self, line: u32, column: impl Into<i128>, text: impl Into<Text>) {
-        self.problems.push(Problem {
+    pub fn add(&mut self, line: u32, column: impl Into<i128>, text: impl Message) {
+        let text = self.problems.make_text(text);
+        self.problems.list.push(Problem {
             line,
             column: column.into(),
             level: self.level,
-            text: text.into().0,
+            text,
             rule: Some(self.rule),
         });
     }
 
     /// A problem at a mark, which counts from 0.
-    pub fn add_at(&mut self, mark: Mark, text: impl Into<Text>) {
+    pub fn add_at(&mut self, mark: Mark, text: impl Message) {
         self.add(mark.line + 1, mark.col + 1, text);
     }
 }
 
-pub struct Text(Cow<'static, [u8]>);
-
-impl From<&'static str> for Text {
-    fn from(text: &'static str) -> Self {
-        Text(Cow::Borrowed(text.as_bytes()))
-    }
-}
-
-impl From<String> for Text {
-    fn from(text: String) -> Self {
-        Text(Cow::Owned(text.into_bytes()))
-    }
-}
-
-impl From<Vec<u8>> for Text {
-    fn from(text: Vec<u8>) -> Self {
-        Text(Cow::Owned(text))
-    }
-}
-
 /// A message with a value from the file between double quotes.
-fn with_value(before: &str, value: &[u8], after: &str) -> Vec<u8> {
-    [before.as_bytes(), b"\"", value, b"\"", after.as_bytes()].concat()
+fn with_value<'t>(before: &'t str, value: &'t [u8], after: &'t str) -> [&'t [u8]; 5] {
+    [before.as_bytes(), b"\"", value, b"\"", after.as_bytes()]
 }
 
 /// yamllint crashes here. The rule reports nothing for this token or line, and
@@ -189,10 +233,10 @@ pub type Outcome = Result<(), Crash>;
 #[derive(Clone, Copy)]
 pub struct View<'a> {
     pub src: &'a Source<'a>,
-    pub token: Token,
-    pub prev: Option<Token>,
-    pub next: Option<Token>,
-    pub next_next: Option<Token>,
+    pub token: &'a Token,
+    pub prev: Option<&'a Token>,
+    pub next: Option<&'a Token>,
+    pub next_next: Option<&'a Token>,
 }
 
 impl<'a> View<'a> {
@@ -200,18 +244,18 @@ impl<'a> View<'a> {
         scalar::value(token, self.src)
     }
 
-    fn prev_is(&self, kinds: &[Kind]) -> bool {
-        self.prev.is_some_and(|t| kinds.contains(&t.kind))
+    fn prev_is(&self, kinds: Kinds) -> bool {
+        self.prev.is_some_and(|t| kinds.contains(t.kind))
     }
 
-    fn next_is(&self, kinds: &[Kind]) -> bool {
-        self.next.is_some_and(|t| kinds.contains(&t.kind))
+    fn next_is(&self, kinds: Kinds) -> bool {
+        self.next.is_some_and(|t| kinds.contains(t.kind))
     }
 
     /// A plain scalar without a tag.
     fn untagged_plain_scalar(&self) -> Option<Cow<'a, [u8]>> {
-        (self.token.is_plain_scalar() && !self.prev_is(&[Kind::Tag]))
-            .then(|| self.value_of(&self.token))
+        (self.token.is_plain_scalar() && !self.prev_is(Kinds::of(&[Kind::Tag])))
+            .then(|| self.value_of(self.token))
     }
 }
 
@@ -222,8 +266,8 @@ pub struct Comment<'a> {
     pub line: u32,
     pub column: u32,
     pub pos: usize,
-    pub before: Token,
-    pub after: Token,
+    pub before: &'a Token,
+    pub after: &'a Token,
     /// Column of the previous comment between the same tokens, and whether it
     /// was inline.
     pub previous: Option<(u32, bool)>,
@@ -267,8 +311,17 @@ impl<'a> Line<'a> {
     }
 }
 
-pub trait TokenRule {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome;
+pub trait TokenRule<'a> {
+    /// The kinds of tokens that the rule does something for. It isn't called for
+    /// others.
+    fn kinds(&self) -> Kinds;
+
+    /// It is also called for any token after one of these.
+    fn kinds_before(&self) -> Kinds {
+        Kinds::NONE
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome;
 }
 
 pub trait CommentRule {
@@ -318,7 +371,7 @@ impl Limit {
 }
 
 fn spaces_after(view: &View, limit: Limit, report: &mut Report) {
-    let token = &view.token;
+    let token = view.token;
     if let Some(next) = view.next
         && token.end.line == next.start.line
     {

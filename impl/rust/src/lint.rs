@@ -2,75 +2,77 @@
 //! lines in the order in which yamllint does, and applies the comments that turn
 //! rules off.
 
-use std::borrow::Cow;
-
 use crate::config::Config;
 use crate::decode::{self, Encoding};
 use crate::parser::Parser;
 use crate::rules::{
-    Checker, Comment, CommentRule, Level, Line, LineRule, Problem, Report, RuleId, TokenRule, View,
+    Checker, Comment, CommentRule, Level, Line, LineRule, Problem, Problems, Report, RuleId,
+    TokenRule, View,
 };
-use crate::scanner::{ErrorKind, Scanner, Source, SyntaxError, unacceptable};
+use crate::scanner::{ErrorKind, Scan, Source, SyntaxError, scan, unacceptable};
 use crate::steps;
 use crate::text;
-use crate::token::{Kind, Token};
+use crate::token::{Kind, Kinds, Token};
 use crate::unicode;
 
 /// Returns the problems of a file in the order in which they are printed.
-pub fn lint(
-    data: Vec<u8>,
-    encoding: Option<Encoding>,
-    config: &Config,
-    path: &[u8],
-) -> Vec<Problem> {
+pub fn lint(data: Vec<u8>, encoding: Option<Encoding>, config: &Config, path: &[u8]) -> Problems {
     let mut bytes = match decode::decode(data, encoding) {
         Ok(text) => text,
         Err(error) => {
             let mut lines = error.before.split(|&b| b == b'\n');
             let first = lines.next().unwrap_or_default();
             if lines.next().is_some() && is_disable_file(first) {
-                return Vec::new();
+                return Problems::default();
             }
             let problem = format!("file is not valid {}", error.name);
-            return vec![problem_after(&error.before, config.compat, &problem)];
+            return only(problem_after(&error.before, config.compat, &problem));
         }
     };
     let first_line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
     if is_disable_file(first_line) {
-        return Vec::new();
+        return Problems::default();
     }
     if let Some((at, c)) = text::first_forbidden(&bytes, !config.compat) {
-        return vec![problem_after(&bytes[..at], config.compat, &unacceptable(c))];
+        return only(problem_after(&bytes[..at], config.compat, &unacceptable(c)));
     }
     bytes.push(0);
 
-    let (scanner, error) = check_syntax(Source::new(&bytes, config.compat));
-    let syntax_error = error.as_ref().map(syntax_problem);
-    if error.is_some_and(|e| e.kind == ErrorKind::Forbidden) {
-        return syntax_error.into_iter().collect();
-    }
-    let mut problems = Linter::new(config, path).run(scanner);
-    if let Some(syntax_error) = syntax_error {
-        insert_syntax_error(&mut problems, syntax_error);
+    let (scan, error) = check_syntax(Source::new(&bytes, config.compat));
+    let error = match error {
+        Some(error) if error.kind == ErrorKind::Forbidden => return only(*error),
+        error => error,
+    };
+    let mut problems = Linter::new(config, path).run(&scan);
+    if let Some(error) = error {
+        insert_syntax_error(&mut problems, &error);
     }
     problems
 }
 
-/// Checks the whole text. The scanner keeps the tokens for the linter.
+/// The result for a file that only gets a syntax error.
+fn only(error: SyntaxError) -> Problems {
+    let mut problems = Problems::default();
+    insert_syntax_error(&mut problems, &error);
+    problems
+}
+
+/// Scans and parses the whole text. The linter needs the tokens too.
 ///
 /// A file that only passes with compat rules is linted with them (D1).
-fn check_syntax(src: Source) -> (Scanner, Option<SyntaxError>) {
-    let (scanner, error) = Parser::new(Scanner::new(src)).check();
-    let may_fall_back = error
-        .as_ref()
-        .is_some_and(|e| e.kind != ErrorKind::Forbidden);
-    if may_fall_back && !src.compat && text::first_forbidden(src.text(), false).is_none() {
-        let compat = Scanner::new(src.with_mode(true));
-        if let (compat, None) = Parser::new(compat).check() {
+fn check_syntax(src: Source) -> (Scan, Option<Box<SyntaxError>>) {
+    let fixed = scan(src);
+    let Err(error) = Parser::new(&fixed).check() else {
+        return (fixed, None);
+    };
+    let may_fall_back = !src.compat && error.kind != ErrorKind::Forbidden;
+    if may_fall_back && text::first_forbidden(src.text(), false).is_none() {
+        let compat = scan(src.with_mode(true));
+        if Parser::new(&compat).check().is_ok() {
             return (compat, None);
         }
     }
-    (scanner, error)
+    (fixed, Some(error))
 }
 
 /// `^#\s*yamllint disable-file\s*$`
@@ -80,18 +82,8 @@ fn is_disable_file(line: &[u8]) -> bool {
         .is_some_and(|rest| text::trim_start(rest).is_empty())
 }
 
-fn syntax_problem(error: &SyntaxError) -> Problem {
-    Problem {
-        line: error.line + 1,
-        column: i128::from(error.col) + 1,
-        level: Level::Error,
-        text: Cow::Owned([b"syntax error: ", &error.problem[..], b" (syntax)"].concat()),
-        rule: None,
-    }
-}
-
 /// The only problem of a file, at the place after `before` (D20).
-fn problem_after(before: &[u8], compat: bool, problem: &str) -> Problem {
+fn problem_after(before: &[u8], compat: bool, problem: &str) -> SyntaxError {
     let bytes = [before, b"\0"].concat();
     let src = Source::new(&bytes, compat);
     let (mut line, mut start, mut at) = (0, 0, 0);
@@ -105,17 +97,25 @@ fn problem_after(before: &[u8], compat: bool, problem: &str) -> Problem {
     }
     let last = &before[start..];
     let marks = last.windows(3).filter(|w| *w == text::BOM).count();
-    syntax_problem(&SyntaxError {
+    SyntaxError {
         line,
         col: (text::char_count(last) - marks) as u32,
         problem: problem.as_bytes().to_vec(),
         kind: ErrorKind::Syntax,
-    })
+    }
 }
 
 /// Puts the syntax error before the first problem that isn't before it. That one
 /// is dropped, because it is probably about the same thing.
-fn insert_syntax_error(problems: &mut Vec<Problem>, error: Problem) {
+fn insert_syntax_error(problems: &mut Problems, error: &SyntaxError) {
+    let error = Problem {
+        line: error.line + 1,
+        column: i128::from(error.col) + 1,
+        level: Level::Error,
+        text: problems.make_text([&b"syntax error: "[..], &error.problem, b" (syntax)"]),
+        rule: None,
+    };
+    let problems = &mut problems.list;
     let place = problems
         .iter()
         .position(|p| error.line <= p.line && error.column <= p.column);
@@ -133,7 +133,12 @@ struct Active<R> {
 }
 
 struct Linter<'c> {
-    token_rules: Vec<Active<Box<dyn TokenRule + 'c>>>,
+    token_rules: Vec<Active<Box<dyn TokenRule<'c> + 'c>>>,
+    /// For each kind of token, the rules that look at it: bit 0 stands for the first
+    /// of `token_rules`, and so on.
+    rules_by_kind: [u32; Kinds::COUNT],
+    /// The same for the kind of the token before.
+    rules_by_kind_before: [u32; Kinds::COUNT],
     comment_rules: Vec<Active<Box<dyn CommentRule + 'c>>>,
     line_rules: Vec<Active<Box<dyn LineRule + 'c>>>,
     /// Sets of rules, see `RuleId::bit`.
@@ -141,7 +146,7 @@ struct Linter<'c> {
     disabled: u32,
     disabled_for_line: u32,
     disabled_for_next_line: u32,
-    problems: Vec<Problem>,
+    problems: Problems,
     /// Where the problems of the current line start. Comments can still turn
     /// them off.
     line_start: usize,
@@ -151,20 +156,30 @@ impl<'c> Linter<'c> {
     fn new(config: &'c Config, path: &'c [u8]) -> Self {
         let mut linter = Linter {
             token_rules: Vec::new(),
+            rules_by_kind: [0; Kinds::COUNT],
+            rules_by_kind_before: [0; Kinds::COUNT],
             comment_rules: Vec::new(),
             line_rules: Vec::new(),
             enabled: 0,
             disabled: 0,
             disabled_for_line: 0,
             disabled_for_next_line: 0,
-            problems: Vec::new(),
+            problems: Problems::default(),
             line_start: 0,
         };
         for rule in config.rules_for(path) {
             let (id, level) = (rule.id, rule.level);
             linter.enabled |= id.bit();
             match rule.options.checker() {
-                Checker::Token(check) => linter.token_rules.push(Active { id, level, check }),
+                Checker::Token(check) => {
+                    let number = linter.token_rules.len();
+                    let (kinds, before) = (check.kinds(), check.kinds_before());
+                    for kind in 0..Kinds::COUNT {
+                        linter.rules_by_kind[kind] |= u32::from(kinds.has(kind)) << number;
+                        linter.rules_by_kind_before[kind] |= u32::from(before.has(kind)) << number;
+                    }
+                    linter.token_rules.push(Active { id, level, check });
+                }
                 Checker::Comment(check) => linter.comment_rules.push(Active { id, level, check }),
                 Checker::Line(check) => linter.line_rules.push(Active { id, level, check }),
             }
@@ -172,34 +187,34 @@ impl<'c> Linter<'c> {
         linter
     }
 
-    /// Goes through the tokens until the first one that can't be scanned. A token
-    /// needs the next two as well.
-    fn run(mut self, mut scanner: Scanner) -> Vec<Problem> {
-        let src = scanner.src;
-        let mut lines = Lines::new(&src);
+    /// Goes through the tokens. A token needs the next two as well, so if there is
+    /// an error after the last one, it stops earlier.
+    fn run(mut self, scan: &'c Scan<'c>) -> Problems {
+        let (src, tokens) = (&scan.src, &scan.tokens);
+        let mut lines = Lines::new(src);
+        let count = match scan.error {
+            None => tokens.len(),
+            Some(_) => tokens.len().saturating_sub(2),
+        };
         let mut prev = None;
-        let mut index = 0;
-        while let Ok(Some(token)) = scanner.token(index)
-            && let Ok(next) = scanner.token(index + 1)
-            && let Ok(next_next) = scanner.token(index + 2)
-        {
+        for (index, token) in tokens[..count].iter().enumerate() {
+            let next = tokens.get(index + 1);
             self.lines_before(token.start.line + 1, &mut lines);
             self.check_token(&View {
-                src: &src,
+                src,
                 token,
                 prev,
                 next,
-                next_next,
+                next_next: tokens.get(index + 2),
             });
             if let Some(next) = next {
-                self.check_comments(&src, token, next, &mut lines);
+                self.check_comments(src, token, next, &mut lines);
             }
             prev = Some(token);
-            index += 1;
         }
         self.lines_before(u32::MAX, &mut lines);
         // What is left comes after the last line, and yamllint forgets it.
-        self.problems.truncate(self.line_start);
+        self.problems.list.truncate(self.line_start);
         self.problems
     }
 
@@ -210,45 +225,52 @@ impl<'c> Linter<'c> {
         }
     }
 
-    fn check_token(&mut self, view: &View) {
-        for rule in &mut self.token_rules {
-            let before = self.problems.len();
+    fn check_token(&mut self, view: &View<'c>) {
+        let mut rules = self.rules_by_kind[view.token.kind as usize];
+        if let Some(prev) = view.prev {
+            rules |= self.rules_by_kind_before[prev.kind as usize];
+        }
+        while rules != 0 {
+            let rule = &mut self.token_rules[rules.trailing_zeros() as usize];
+            rules &= rules - 1;
+            let before = self.problems.list.len();
             let mut report = Report {
                 problems: &mut self.problems,
                 rule: rule.id,
                 level: rule.level,
             };
             if rule.check.check(view, &mut report).is_err() {
-                self.problems.truncate(before);
+                self.problems.list.truncate(before);
             }
         }
     }
 
     fn check_line(&mut self, line: &Line) {
         for rule in &self.line_rules {
-            let before = self.problems.len();
+            let before = self.problems.list.len();
             let mut report = Report {
                 problems: &mut self.problems,
                 rule: rule.id,
                 level: rule.level,
             };
             if rule.check.check(line, &mut report).is_err() {
-                self.problems.truncate(before);
+                self.problems.list.truncate(before);
             }
         }
         // Everything about this line is known now.
         let disabled = self.disabled | self.disabled_for_line;
         if disabled != 0 {
-            let of_line = self.problems.split_off(self.line_start);
+            let of_line = self.problems.list.split_off(self.line_start);
             let is_enabled = |p: &Problem| p.rule.is_none_or(|rule| rule.bit() & disabled == 0);
-            self.problems.extend(of_line.into_iter().filter(is_enabled));
+            let enabled = of_line.into_iter().filter(is_enabled);
+            self.problems.list.extend(enabled);
         }
-        self.line_start = self.problems.len();
+        self.line_start = self.problems.list.len();
         self.disabled_for_line = std::mem::take(&mut self.disabled_for_next_line);
     }
 
     /// Finds the comments between two tokens: one for each line with a `#`.
-    fn check_comments(&mut self, src: &Source, before: Token, after: Token, lines: &mut Lines) {
+    fn check_comments(&mut self, src: &Source, before: &Token, after: &Token, lines: &mut Lines) {
         if before.end.line == after.start.line
             && before.kind != Kind::StreamStart
             && after.kind != Kind::StreamEnd
@@ -257,6 +279,9 @@ impl<'c> Linter<'c> {
         }
         let mut pos = before.end.at();
         let gap = src.bytes.get(pos..after.start.at()).unwrap_or(&[]);
+        if !gap.contains(&b'#') {
+            return;
+        }
         let mut column = before.end.col + 1;
         let mut previous = None;
         let mut indent_before = None;
@@ -322,7 +347,7 @@ fn line_indent(src: &Source, at: usize) -> u32 {
     let start = newline.map_or(0, |i| i + 1);
     steps::add(at - start);
     let line = &src.bytes[start..];
-    line.iter().take_while(|&&b| b == b' ').count() as u32
+    text::count_spaces(line) as u32
 }
 
 /// Reads a comment like `# yamllint disable rule:colons rule:commas`, which ends
@@ -386,10 +411,9 @@ impl<'a> Lines<'a> {
         let start = self.start?;
         self.number += 1;
         let text = self.src.text();
-        let length = text[start..].iter().position(|&b| b == b'\n');
-        let mut end = start + length.unwrap_or(text.len() - start);
-        self.start = length.map(|_| end + 1);
-        if length.is_some() && end > 0 && text[end - 1] == b'\r' {
+        let mut end = text::find_byte(text, start, |b| b == b'\n');
+        self.start = (end < text.len()).then_some(end + 1);
+        if self.start.is_some() && end > 0 && text[end - 1] == b'\r' {
             end -= 1;
         }
         Some(Line {
@@ -409,8 +433,8 @@ mod tests {
     fn run(config: &str, text: &[u8]) -> Vec<String> {
         let config = Config::load(Origin::Text(config.as_bytes()), None).unwrap();
         let problems = lint(text.to_vec(), None, &config, b"");
-        let lines = problems.iter().map(|p| {
-            let text = String::from_utf8_lossy(&p.text);
+        let lines = problems.list.iter().map(|p| {
+            let text = String::from_utf8_lossy(problems.text(p));
             format!("{}:{} {text}", p.line, p.column)
         });
         lines.collect()
@@ -453,6 +477,24 @@ mod tests {
                 "2:5 syntax error: mapping values are not allowed here (syntax)",
             ]
         );
+    }
+
+    /// yamllint ignores a tag or anchor on the line of the key, also when it decides
+    /// what ends there.
+    #[test]
+    fn indentation_after_property() {
+        for property in ["!t", "&a"] {
+            let text = format!("a: {property}\n- !t\nb: {property}\nb: 1\n");
+            assert_eq!(
+                run("rules: {indentation: enable}", text.as_bytes()),
+                [
+                    "2:1 wrong indentation: expected at least 1",
+                    "3:1 wrong indentation: expected 2 but found 0",
+                    "4:1 wrong indentation: expected at least 1",
+                ],
+                "{property}"
+            );
+        }
     }
 
     #[test]

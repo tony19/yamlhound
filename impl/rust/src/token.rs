@@ -10,6 +10,12 @@ pub struct Mark {
 }
 
 impl Mark {
+    pub const START: Mark = Mark {
+        pos: 0,
+        line: 0,
+        col: 0,
+    };
+
     pub fn at(self) -> usize {
         self.pos as usize
     }
@@ -39,6 +45,36 @@ pub enum Kind {
     Scalar,
     /// Marks where a key may start in the scanner. It is never handed out.
     MaybeKey,
+}
+
+/// A set of kinds: a number with one bit for each.
+#[derive(Clone, Copy, Debug)]
+pub struct Kinds(u32);
+
+impl Kinds {
+    pub const NONE: Kinds = Kinds(0);
+    pub const ALL: Kinds = Kinds(u32::MAX);
+    /// How many kinds there are.
+    pub const COUNT: usize = Kind::MaybeKey as usize + 1;
+
+    pub const fn of(kinds: &[Kind]) -> Self {
+        let mut set = 0;
+        let mut i = 0;
+        while i < kinds.len() {
+            set |= 1 << kinds[i] as u32;
+            i += 1;
+        }
+        Kinds(set)
+    }
+
+    pub fn contains(self, kind: Kind) -> bool {
+        self.has(kind as usize)
+    }
+
+    /// Whether it has the kind with this number.
+    pub fn has(self, number: usize) -> bool {
+        self.0 >> number & 1 != 0
+    }
 }
 
 impl Kind {
@@ -101,22 +137,19 @@ pub struct Token {
     pub verbatim: bool,
     /// The value has no characters.
     pub empty: bool,
-    /// A block scalar that starts in column 0 (F13).
-    pub unindented: bool,
     pub start: Mark,
     pub end: Mark,
-    /// Block scalars: the column where the content starts.
+    /// Block scalars: the column where the content starts. Only 0 for F13.
     pub indent: u32,
 }
 
 impl Token {
-    pub fn new(kind: Kind, start: Mark, end: Mark) -> Self {
+    pub const fn new(kind: Kind, start: Mark, end: Mark) -> Self {
         Token {
             kind,
             style: Style::Plain,
             verbatim: false,
             empty: false,
-            unindented: false,
             start,
             end,
             indent: 0,
@@ -129,6 +162,11 @@ impl Token {
 
     pub fn is_block_scalar(&self) -> bool {
         self.kind == Kind::Scalar && self.style.is_block()
+    }
+
+    /// A block scalar whose content starts in column 0 (F13).
+    pub fn is_unindented(&self) -> bool {
+        self.is_block_scalar() && self.indent == 0
     }
 
     /// The name of an anchor or alias.

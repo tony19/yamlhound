@@ -7,8 +7,7 @@ use std::io::{self, IsTerminal, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{self, ExitCode};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 
 use crate::args::{self, Args, Exit, HELP};
@@ -88,7 +87,7 @@ fn write_stdout(text: &[u8]) {
 
 // Config
 
-fn load_config(args: &Args) -> Result<(Config, Option<Encoding>), Vec<u8>> {
+pub fn load_config(args: &Args) -> Result<(Config, Option<Encoding>), Vec<u8>> {
     let encoding = match env::var_os("YAMLLINT_FILE_ENCODING") {
         None => None,
         Some(name) => {
@@ -203,27 +202,22 @@ fn expand_home(path: Vec<u8>) -> PathBuf {
 // Linting
 
 fn run(args: &Args, config: &Config, encoding: Option<Encoding>) -> ExitCode {
-    let files = find_files(&args.files, config);
     if args.list_files {
         let mut out = Vec::new();
-        for file in files {
+        find_files(&args.files, config, |file| {
             let path = file.as_os_str().as_bytes();
             if !config.is_file_ignored(&text::from_os(path)) {
                 out.extend(path);
                 out.push(b'\n');
             }
-        }
+        });
         write_stdout(&out);
         return ExitCode::SUCCESS;
     }
 
-    let linter = FileLinter {
-        config,
-        encoding,
-        format: args.format.unwrap_or_else(detect_format),
-        no_warnings: args.no_warnings,
-    };
-    let jobs = args.jobs.unwrap_or(1).min(files.len()).min(MAX_THREADS);
+    let format = args.format.unwrap_or_else(detect_format);
+    let linter = FileLinter::new(config, encoding, format, args.no_warnings);
+    let jobs = args.jobs.unwrap_or(1).min(MAX_THREADS);
     let mut highest = None;
     let mut show = |result: FileResult| match result {
         Ok((text, level)) => {
@@ -236,8 +230,10 @@ fn run(args: &Args, config: &Config, encoding: Option<Encoding>) -> ExitCode {
         }
     };
     if jobs > 1 {
-        lint_in_parallel(&linter, &files, jobs, &mut show);
+        lint_in_parallel(&linter, &args.files, jobs, &mut show);
     } else {
+        let mut files = Vec::new();
+        find_files(&args.files, config, |file| files.push(file));
         for file in &files {
             show(linter.lint_file(file));
         }
@@ -252,22 +248,20 @@ fn run(args: &Args, config: &Config, encoding: Option<Encoding>) -> ExitCode {
     }
 }
 
-fn find_files(items: &[Vec<u8>], config: &Config) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+pub fn find_files(items: &[Vec<u8>], config: &Config, mut found: impl FnMut(PathBuf)) {
     for item in items {
         let path = path_from_text(item);
         if !path.is_dir() {
-            files.push(path);
+            found(path);
             continue;
         }
         files::walk(path, &mut |file| {
             let name = text::from_os(file.as_os_str().as_bytes());
             if config.is_yaml_file(&name) && !config.is_file_ignored(&name) {
-                files.push(file);
+                found(file);
             }
         });
     }
-    files
 }
 
 fn detect_format() -> Format {
@@ -281,7 +275,7 @@ fn detect_format() -> Format {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Severity {
+pub enum Severity {
     Warning,
     Error,
 }
@@ -290,14 +284,28 @@ enum Severity {
 /// program.
 type FileResult = Result<(Vec<u8>, Option<Severity>), Vec<u8>>;
 
-struct FileLinter<'a> {
+pub struct FileLinter<'a> {
     config: &'a Config,
     encoding: Option<Encoding>,
     format: Format,
     no_warnings: bool,
 }
 
-impl FileLinter<'_> {
+impl<'a> FileLinter<'a> {
+    pub fn new(
+        config: &'a Config,
+        encoding: Option<Encoding>,
+        format: Format,
+        no_warnings: bool,
+    ) -> Self {
+        FileLinter {
+            config,
+            encoding,
+            format,
+            no_warnings,
+        }
+    }
+
     fn lint_file(&self, file: &Path) -> FileResult {
         let name = text::from_os(file.as_os_str().as_bytes());
         let path = name.strip_prefix(b"./").unwrap_or(&name);
@@ -315,62 +323,74 @@ impl FileLinter<'_> {
         Ok(self.lint(files::read_stdin()?, b"", b"stdin"))
     }
 
-    fn lint(&self, data: Vec<u8>, path: &[u8], name: &[u8]) -> (Vec<u8>, Option<Severity>) {
+    pub fn lint(&self, data: Vec<u8>, path: &[u8], name: &[u8]) -> (Vec<u8>, Option<Severity>) {
         let problems = lint::lint(data, self.encoding, self.config, path);
         let severity = |problem: &Problem| match problem.level {
             Level::Warning => Severity::Warning,
             Level::Error => Severity::Error,
         };
-        let highest = problems.iter().map(severity).max();
+        let highest = problems.list.iter().map(severity).max();
         let is_shown = |problem: &&Problem| !self.no_warnings || problem.level == Level::Error;
-        let shown: Vec<&Problem> = problems.iter().filter(is_shown).collect();
+        let shown: Vec<_> = problems.list.iter().filter(is_shown).collect();
         let mut out = Vec::new();
-        output::write(&mut out, self.format, name, &shown);
+        output::write(&mut out, self.format, name, &problems, &shown);
         (out, highest)
     }
 }
 
-/// Lints with several threads, and shows the results in the order of the files.
+/// Lints with several threads, which start while this one still looks for files.
+/// Shows the results in the order of the files.
 fn lint_in_parallel(
     linter: &FileLinter,
-    files: &[PathBuf],
+    items: &[Vec<u8>],
     jobs: usize,
     show: &mut impl FnMut(FileResult),
 ) {
-    let next = AtomicUsize::new(0);
+    let (file_sender, files) = mpsc::channel::<(usize, PathBuf)>();
+    let files = Mutex::new(files);
     let work = |results: mpsc::Sender<(usize, FileResult)>| {
         loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(file) = files.get(index) else { return };
-            if results.send((index, linter.lint_file(file))).is_err() {
+            // The lock must not be held while linting.
+            let next = files.lock().map(|files| files.recv());
+            let Ok(Ok((index, file))) = next else { return };
+            if results.send((index, linter.lint_file(&file))).is_err() {
                 return;
             }
         }
     };
     thread::scope(|scope| {
         let (sender, results) = mpsc::channel();
-        for _ in 0..jobs {
-            let sender = sender.clone();
-            // If there can't be more threads, go on with fewer.
-            if thread::Builder::new()
-                .spawn_scoped(scope, || work(sender))
-                .is_err()
-            {
-                break;
+        let mut threads = 0;
+        let mut may_start = true;
+        let mut count = 0;
+        find_files(items, linter.config, |file| {
+            // The receiver exists until the end.
+            let _ = file_sender.send((count, file));
+            count += 1;
+            if may_start && threads < jobs {
+                let sender = sender.clone();
+                let thread = thread::Builder::new().spawn_scoped(scope, || work(sender));
+                // If there can't be more threads, go on with fewer.
+                may_start = thread.is_ok();
+                threads += usize::from(may_start);
             }
+        });
+        drop(file_sender);
+        if threads == 0 {
+            work(sender);
+        } else {
+            drop(sender);
         }
-        drop(sender);
 
         let mut early = HashMap::new();
-        for (index, file) in files.iter().enumerate() {
+        for index in 0..count {
             let result = loop {
                 if let Some(result) = early.remove(&index) {
                     break result;
                 }
                 match results.recv() {
                     Ok((index, result)) => early.insert(index, result),
-                    // There are no threads at all.
-                    Err(_) => break linter.lint_file(file),
+                    Err(_) => return,
                 };
             };
             show(result);

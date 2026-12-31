@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::{Outcome, Report, TokenRule, View, with_value};
-use crate::token::{Kind, Mark};
+use crate::token::{Kind, Kinds, Mark};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -33,15 +33,32 @@ impl<'o> Rule<'o> {
     }
 }
 
-const DOCUMENT_EDGES: &[Kind] = &[Kind::StreamEnd, Kind::DocumentStart, Kind::DocumentEnd];
+const DOCUMENT_EDGES: Kinds = Kinds::of(&[Kind::StreamEnd, Kind::DocumentStart, Kind::DocumentEnd]);
 
-impl TokenRule for Rule<'_> {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
-        let token = &view.token;
+impl<'a> TokenRule<'a> for Rule<'_> {
+    fn kinds(&self) -> Kinds {
         let options = self.options;
-        if !(options.forbid_undeclared || options.forbid_duplicated || options.forbid_unused) {
-            return Ok(());
+        if options.forbid_unused {
+            // It looks for the last token of a document.
+            Kinds::ALL
+        } else if options.forbid_undeclared || options.forbid_duplicated {
+            const {
+                Kinds::of(&[
+                    Kind::StreamStart,
+                    Kind::DocumentStart,
+                    Kind::DocumentEnd,
+                    Kind::Alias,
+                    Kind::Anchor,
+                ])
+            }
+        } else {
+            Kinds::NONE
         }
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
+        let token = view.token;
+        let options = self.options;
         if matches!(
             token.kind,
             Kind::StreamStart | Kind::DocumentStart | Kind::DocumentEnd

@@ -3,8 +3,8 @@
 
 use super::{Int, Outcome, Report, TokenRule, View, is_explicit_key};
 use crate::scanner::Source;
-use crate::text::BOM;
-use crate::token::{Kind, Style, Token};
+use crate::text::{self, BOM};
+use crate::token::{Kind, Kinds, Style, Token};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndentSequences {
@@ -38,7 +38,7 @@ enum Type {
 struct Parent {
     kind: Type,
     indent: i128,
-    line_indent: Option<i128>,
+    line_indent: Option<u32>,
     explicit_key: bool,
     implicit_block_seq: bool,
 }
@@ -60,7 +60,7 @@ pub struct Rule<'o> {
     stack: Vec<Parent>,
     /// Number of the last line with a visible token so far, from 1.
     current_line: u32,
-    current_line_indent: Option<i128>,
+    current_line_indent: Option<u32>,
 }
 
 impl<'o> Rule<'o> {
@@ -77,7 +77,7 @@ impl<'o> Rule<'o> {
         rule
     }
 
-    fn push(&mut self, kind: Type, indent: i128, line_indent: Option<i128>) {
+    fn push(&mut self, kind: Type, indent: i128, line_indent: Option<u32>) {
         self.stack.push(Parent {
             kind,
             indent,
@@ -88,9 +88,10 @@ impl<'o> Rule<'o> {
     }
 
     /// Entry number `depth` of the stack, counted from 1 at the top.
-    fn parent(&self, depth: usize) -> Step<Parent> {
-        let index = self.stack.len().checked_sub(depth).ok_or(Stop::Crash)?;
-        Ok(self.stack[index])
+    #[inline]
+    fn parent(&self, depth: usize) -> Step<&Parent> {
+        let index = self.stack.len().wrapping_sub(depth);
+        self.stack.get(index).ok_or(Stop::Crash)
     }
 
     /// The indentation inside something that is indented by `base`. The first
@@ -108,7 +109,7 @@ impl<'o> Rule<'o> {
     }
 
     fn step(&mut self, view: &View, report: &mut Report) -> Step<()> {
-        let token = &view.token;
+        let token = view.token;
         let is_visible = !matches!(
             token.kind,
             Kind::StreamStart | Kind::StreamEnd | Kind::BlockEnd
@@ -125,35 +126,37 @@ impl<'o> Rule<'o> {
         if is_visible {
             self.current_line = real_end_line(view.src, token);
             if first_in_line {
-                self.current_line_indent = Some(found);
+                self.current_line_indent = Some(token.start.col);
             }
         }
-        self.enter(view)?;
-        self.leave(view)
+        let mut view = *view;
+        self.enter(&mut view)?;
+        self.leave(&view)
     }
 
     fn check_first_in_line(&mut self, view: &View, found: i128, report: &mut Report) -> Step<()> {
-        let token = &view.token;
+        let token = view.token;
         let parent = self.parent(1)?;
         let mut expected = parent.indent;
         if matches!(token.kind, Kind::FlowMappingEnd | Kind::FlowSequenceEnd) {
-            expected = parent.line_indent.ok_or(Stop::Crash)?;
+            expected = parent.line_indent.ok_or(Stop::Crash)?.into();
         } else if parent.kind == Type::Key && parent.explicit_key && token.kind != Kind::Value {
             expected = self.detect_indent(expected, view.src, token);
         }
         if found != expected {
-            let text = if expected < 0 {
-                format!("wrong indentation: expected at least {}", found + 1)
+            if expected < 0 {
+                let least = Int::new(found + 1);
+                let text = format_args!("wrong indentation: expected at least {least}");
+                report.add_at(token.start, text);
             } else {
-                format!("wrong indentation: expected {expected} but found {found}")
-            };
-            report.add_at(token.start, text);
+                add_wrong(report, token.start.line + 1, found, expected);
+            }
         }
         Ok(())
     }
 
     fn check_scalar(&mut self, view: &View, report: &mut Report) -> Step<()> {
-        let token = &view.token;
+        let token = view.token;
         if token.start.line == token.end.line {
             return Ok(());
         }
@@ -167,7 +170,7 @@ impl<'o> Rule<'o> {
         {
             at += next + 1;
             line += 1;
-            let spaces = bytes[at..].iter().take_while(|&&b| b == b' ').count();
+            let spaces = text::count_spaces(&bytes[at..]);
             if bytes[at + spaces] == b'\n' {
                 continue;
             }
@@ -177,8 +180,7 @@ impl<'o> Rule<'o> {
                 None => *expected.insert(self.expected_in_scalar(token, found)?),
             };
             if found != expected {
-                let text = format!("wrong indentation: expected {expected} but found {found}");
-                report.add(line, found + 1, text);
+                add_wrong(report, line, found, expected);
             }
         }
         Ok(())
@@ -186,7 +188,7 @@ impl<'o> Rule<'o> {
 
     fn expected_in_scalar(&mut self, token: &Token, found: i128) -> Step<i128> {
         let column = i128::from(token.start.col);
-        if token.unindented {
+        if token.is_unindented() {
             return Ok(0);
         }
         match token.style {
@@ -210,8 +212,8 @@ impl<'o> Rule<'o> {
     }
 
     /// Adds what the token opens.
-    fn enter(&mut self, view: &View) -> Step<()> {
-        let token = &view.token;
+    fn enter(&mut self, view: &mut View) -> Step<()> {
+        let token = view.token;
         let column = i128::from(token.start.col);
         match token.kind {
             Kind::BlockMappingStart | Kind::BlockSequenceStart => {
@@ -233,7 +235,7 @@ impl<'o> Rule<'o> {
                 let indent = if next.start.line == token.start.line {
                     i128::from(next.start.col)
                 } else {
-                    self.detect_indent(line_indent, view.src, &next)
+                    self.detect_indent(line_indent.into(), view.src, next)
                 };
                 let kind = if token.kind == Kind::FlowMappingStart {
                     Type::FlowMapping
@@ -242,7 +244,9 @@ impl<'o> Rule<'o> {
                 };
                 self.push(kind, indent, Some(line_indent));
             }
-            Kind::BlockEntry if !view.next_is(&[Kind::BlockEntry, Kind::BlockEnd]) => {
+            Kind::BlockEntry
+                if !view.next_is(const { Kinds::of(&[Kind::BlockEntry, Kind::BlockEnd]) }) =>
+            {
                 // There is no start token for a sequence that isn't indented.
                 if self.parent(1)?.kind != Type::BlockSequence {
                     self.push(Type::BlockSequence, column, None);
@@ -255,7 +259,7 @@ impl<'o> Rule<'o> {
                 let indent = if next.start.line == token.end.line || next_column == column {
                     next_column
                 } else {
-                    self.detect_indent(column, view.src, &next)
+                    self.detect_indent(column, view.src, next)
                 };
                 self.push(Type::BlockEntry, indent, None);
             }
@@ -272,8 +276,9 @@ impl<'o> Rule<'o> {
         Ok(())
     }
 
-    fn enter_value(&mut self, view: &View) -> Step<()> {
-        let key = self.parent(1)?;
+    /// May change `view.next`, which matters for `leave` too.
+    fn enter_value(&mut self, view: &mut View) -> Step<()> {
+        let key = *self.parent(1)?;
         if key.kind != Type::Key {
             return Err(Stop::Assertion);
         }
@@ -284,6 +289,7 @@ impl<'o> Rule<'o> {
             let next_next = view.next_next.ok_or(Stop::Crash)?;
             if next.start.line < next_next.start.line {
                 next = next_next;
+                view.next = Some(next);
             }
         }
         if matches!(
@@ -295,7 +301,7 @@ impl<'o> Rule<'o> {
         let next_column = i128::from(next.start.col);
         let is_sequence = matches!(next.kind, Kind::BlockSequenceStart | Kind::BlockEntry);
         let indent = if key.explicit_key {
-            self.detect_indent(key.indent, view.src, &next)
+            self.detect_indent(key.indent, view.src, next)
         } else if next.start.line == prev.start.line {
             next_column
         } else if is_sequence {
@@ -307,7 +313,7 @@ impl<'o> Rule<'o> {
                     IndentSequences::No
                 };
                 if is_indented {
-                    self.detect_indent(key.indent, view.src, &next)
+                    self.detect_indent(key.indent, view.src, next)
                 } else {
                     key.indent
                 }
@@ -317,11 +323,11 @@ impl<'o> Rule<'o> {
                     IndentSequences::Whatever if !is_indented => key.indent,
                     // It should be indented, but nothing tells by how much yet.
                     IndentSequences::Yes if !is_indented && self.spaces.is_none() => -1,
-                    _ => self.detect_indent(key.indent, view.src, &next),
+                    _ => self.detect_indent(key.indent, view.src, next),
                 }
             }
         } else {
-            self.detect_indent(key.indent, view.src, &next)
+            self.detect_indent(key.indent, view.src, next)
         };
         self.push(Type::Value, indent, None);
         Ok(())
@@ -349,12 +355,12 @@ impl<'o> Rule<'o> {
                 && kind != Kind::BlockEntry
                 && self.parent(2)?.implicit_block_seq
                 && !is_property
-                && !view.next_is(&[Kind::BlockEntry])
+                && !view.next_is(const { Kinds::of(&[Kind::BlockEntry]) })
             {
                 self.stack.pop();
                 self.stack.pop();
             } else if parent.kind == Type::BlockEntry
-                && view.next_is(&[Kind::BlockEntry, Kind::BlockEnd])
+                && view.next_is(const { Kinds::of(&[Kind::BlockEntry, Kind::BlockEnd]) })
             {
                 self.stack.pop();
             } else if parent.kind == Type::Value && kind != Kind::Value && !is_property {
@@ -364,12 +370,16 @@ impl<'o> Rule<'o> {
                 self.stack.pop();
                 self.stack.pop();
             } else if parent.kind == Type::Key
-                && view.next_is(&[
-                    Kind::BlockEnd,
-                    Kind::FlowMappingEnd,
-                    Kind::FlowSequenceEnd,
-                    Kind::Key,
-                ])
+                && view.next_is(
+                    const {
+                        Kinds::of(&[
+                            Kind::BlockEnd,
+                            Kind::FlowMappingEnd,
+                            Kind::FlowSequenceEnd,
+                            Kind::Key,
+                        ])
+                    },
+                )
             {
                 // A key without a value.
                 self.stack.pop();
@@ -380,8 +390,12 @@ impl<'o> Rule<'o> {
     }
 }
 
-impl TokenRule for Rule<'_> {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
+impl<'a> TokenRule<'a> for Rule<'_> {
+    fn kinds(&self) -> Kinds {
+        Kinds::ALL
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
         match self.step(view, report) {
             Ok(()) => Ok(()),
             Err(Stop::Crash) => Err(super::Crash),
@@ -392,6 +406,12 @@ impl TokenRule for Rule<'_> {
             }
         }
     }
+}
+
+fn add_wrong(report: &mut Report, line: u32, found: i128, expected: i128) {
+    let (expected, actual) = (Int::new(expected), Int::new(found));
+    let text = format_args!("wrong indentation: expected {expected} but found {actual}");
+    report.add(line, found + 1, text);
 }
 
 /// The line of the last character of a token that isn't white space, from 1.

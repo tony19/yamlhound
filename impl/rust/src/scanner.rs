@@ -2,13 +2,12 @@
 //! it has the changes F1 to F15 of docs/specs/behaviour.md, section 3. D
 //! numbers refer to reference/DECISIONS.md.
 //!
-//! Tokens are scanned when they are asked for and kept, so the syntax check
-//! and the linter can both read them from the start. A token is only handed out
-//! when PyYAML would: a possible key is held back until it is known whether a
-//! `:` follows. An error therefore hides the tokens that were being held back.
+//! The whole text is scanned at once, and the syntax check and the linter both
+//! read the tokens. PyYAML scans them when they are needed, and holds back a
+//! possible key until it is known whether a `:` follows. So an error hides the
+//! tokens that would have been held back at that point.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
 
 use crate::steps;
 use crate::text::{self, BOM};
@@ -32,13 +31,39 @@ pub enum ErrorKind {
     HugeNumber,
 }
 
-type Result<T> = std::result::Result<T, SyntaxError>;
+type Result<T> = std::result::Result<T, Box<SyntaxError>>;
 
 /// Python's limit for reading a number.
 pub const MAX_DIGITS: usize = 4300;
 
 /// The longest a key can be on one line, in code points.
 const MAX_KEY_LENGTH: u32 = 1024;
+
+/// Bytes that end a fast loop.
+type Stops = [bool; 256];
+
+/// The bytes in `stops`, NUL, and all that aren't ASCII, because those need a
+/// closer look: they don't all count as a column.
+const fn stops(bytes: &[u8]) -> Stops {
+    let mut table = [false; 256];
+    table[0] = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        table[bytes[i] as usize] = true;
+        i += 1;
+    }
+    let mut byte = 0x80;
+    while byte < 0x100 {
+        table[byte] = true;
+        byte += 1;
+    }
+    table
+}
+
+static SINGLE_QUOTED_STOPS: Stops = stops(b"\r\n'");
+static DOUBLE_QUOTED_STOPS: Stops = stops(b"\r\n\"\\");
+static PLAIN_STOPS: Stops = stops(b" \t\r\n:#");
+static FLOW_PLAIN_STOPS: Stops = stops(b" \t\r\n:#,[]{}?");
 
 /// Text to scan. It ends with a NUL that isn't part of it, and has no other.
 #[derive(Clone, Copy)]
@@ -92,12 +117,20 @@ impl<'a> Source<'a> {
     }
 
     fn at_line_end(&self, at: usize) -> bool {
-        self.byte(at) == 0 || self.line_break(at) > 0
+        match self.byte(at) {
+            0 | b'\n' | b'\r' => true,
+            0..0x80 => false,
+            _ => self.line_break(at) > 0,
+        }
     }
 
     /// At white space, a line break or the end.
     pub fn at_blank(&self, at: usize) -> bool {
-        matches!(self.byte(at), b' ' | b'\t') || self.at_line_end(at)
+        match self.byte(at) {
+            b' ' | b'\t' | 0 | b'\n' | b'\r' => true,
+            0..0x80 => false,
+            _ => self.line_break(at) > 0,
+        }
     }
 
     /// Like `at_blank`, but in compat a tab doesn't count.
@@ -111,7 +144,18 @@ impl<'a> Source<'a> {
 
     /// At `---` or `...` with a blank after it.
     fn at_document_marker(&self, at: usize) -> bool {
-        matches!(self.bytes.get(at..at + 3), Some(b"---" | b"...")) && self.at_blank(at + 3)
+        matches!(self.byte(at), b'-' | b'.')
+            && matches!(self.bytes.get(at..at + 3), Some(b"---" | b"..."))
+            && self.at_blank(at + 3)
+    }
+
+    /// The next byte from `at` on that is in `stops`.
+    fn find(&self, at: usize, stops: &Stops) -> usize {
+        let rest = &self.bytes[at..];
+        at + rest
+            .iter()
+            .position(|&b| stops[usize::from(b)])
+            .unwrap_or(rest.len())
     }
 
     pub fn starts_with_bom(&self, at: usize) -> bool {
@@ -143,30 +187,86 @@ struct PossibleKey {
 /// always at the front.
 #[derive(Default)]
 struct PossibleKeys {
-    keys: VecDeque<PossibleKey>,
+    keys: Vec<PossibleKey>,
+    /// How many keys at the front of `keys` don't count any more.
+    dropped: usize,
 }
 
 impl PossibleKeys {
+    fn first(&self) -> Option<&PossibleKey> {
+        self.keys.get(self.dropped)
+    }
+
     fn at_level(&self, level: i64) -> Option<PossibleKey> {
-        self.keys.back().filter(|k| k.level == level).copied()
+        self.keys.last().filter(|k| k.level == level).copied()
+    }
+
+    fn drop_first(&mut self) {
+        self.dropped += 1;
+        self.forget_dropped();
+    }
+
+    fn drop_last(&mut self) {
+        self.keys.pop();
+        self.forget_dropped();
+    }
+
+    fn forget_dropped(&mut self) {
+        if self.dropped == self.keys.len() {
+            self.keys.clear();
+            self.dropped = 0;
+        }
     }
 }
 
-pub struct Scanner<'a> {
+/// All tokens of a text, or those before the first error.
+pub struct Scan<'a> {
     pub src: Source<'a>,
-    /// First the tokens that have been handed out, and from `waiting` on those that
-    /// haven't. Unused `MaybeKey`s are dropped between the two.
+    pub tokens: Vec<Token>,
+    pub error: Option<Box<SyntaxError>>,
+}
+
+impl Scan<'_> {
+    /// Token number `index`, or the error if it comes first. After the end, there
+    /// are only more ends.
+    pub fn token(&self, index: usize) -> Result<&Token> {
+        static END: Token = Token::new(Kind::StreamEnd, Mark::START, Mark::START);
+        match (self.tokens.get(index), &self.error) {
+            (Some(token), _) => Ok(token),
+            (None, Some(error)) => Err(error.clone()),
+            (None, None) => Ok(&END),
+        }
+    }
+}
+
+pub fn scan(src: Source) -> Scan {
+    let mut scanner = Scanner::new(src);
+    let error = scanner.scan().err();
+    let mut tokens = scanner.tokens;
+    if error.is_some() {
+        tokens.truncate(scanner.known);
+    }
+    if scanner.has_unused_marks {
+        tokens.retain(|token| token.kind != Kind::MaybeKey);
+    }
+    Scan { src, tokens, error }
+}
+
+struct Scanner<'a> {
+    src: Source<'a>,
     tokens: Vec<Token>,
-    ready: usize,
-    waiting: usize,
+    /// How many tokens can't change any more: those before the first possible key.
+    known: usize,
+    /// There may be a `MaybeKey` that is no key.
+    has_unused_marks: bool,
     done: bool,
-    /// Once there is an error, there are no more tokens.
-    error: Option<SyntaxError>,
 
     pos: usize,
     line: u32,
-    col: u32,
-    /// Byte order marks so far on this line, which `col` leaves out.
+    /// Where the line would start if every byte since then was one column. So it
+    /// moves on for byte order marks, and for characters with several bytes.
+    line_base: usize,
+    /// Byte order marks so far on this line, which aren't counted as columns.
     marks: u32,
 
     flow_level: i64,
@@ -190,18 +290,20 @@ pub struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
-    pub fn new(src: Source<'a>) -> Self {
-        let start = Mark::default();
+    fn new(src: Source<'a>) -> Self {
+        let start = Mark::START;
+        // Enough for most files, so that the tokens don't have to move.
+        let mut tokens = Vec::with_capacity(src.bytes.len() / 8 + 8);
+        tokens.push(Token::new(Kind::StreamStart, start, start));
         Scanner {
             src,
-            tokens: vec![Token::new(Kind::StreamStart, start, start)],
-            ready: 0,
-            waiting: 0,
+            tokens,
+            known: 0,
+            has_unused_marks: false,
             done: false,
-            error: None,
             pos: 0,
             line: 0,
-            col: 0,
+            line_base: 0,
             marks: 0,
             flow_level: 0,
             indent: -1,
@@ -216,48 +318,15 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// Token number `index`, or `None` after the end. Tokens must be asked for in
-    /// order the first time. After an error, only earlier ones may be asked for.
-    pub fn token(&mut self, index: usize) -> Result<Option<Token>> {
-        while index >= self.ready {
-            if let Some(error) = &self.error {
-                return Err(error.clone());
-            }
-            if let Err(error) = self.prepare_token() {
-                self.error = Some(error);
-                continue;
-            }
-            let Some(&token) = self.tokens.get(self.waiting) else {
-                return Ok(None);
-            };
-            self.waiting += 1;
-            if token.kind != Kind::MaybeKey {
-                self.tokens[self.ready] = token;
-                self.ready += 1;
-            }
-        }
-        Ok(Some(self.tokens[index]))
-    }
-
-    /// Scans until the next token can't change any more.
-    fn prepare_token(&mut self) -> Result<()> {
-        while self.needs_more()? {
+    fn scan(&mut self) -> Result<()> {
+        while !self.done {
+            let first = |keys: &PossibleKeys| keys.first().map_or(usize::MAX, |key| key.token);
+            let first_key = first(&self.short_keys).min(first(&self.long_keys));
+            self.known = first_key.min(self.tokens.len());
             self.fetch_more()?;
+            self.drop_old_keys()?;
         }
         Ok(())
-    }
-
-    fn needs_more(&mut self) -> Result<bool> {
-        if self.done {
-            return Ok(false);
-        }
-        if self.waiting == self.tokens.len() {
-            return Ok(true);
-        }
-        self.drop_old_keys()?;
-        let first = |keys: &PossibleKeys| keys.keys.front().map(|k| k.token);
-        Ok(first(&self.short_keys) == Some(self.waiting)
-            || first(&self.long_keys) == Some(self.waiting))
     }
 
     // Moving through the text
@@ -270,57 +339,58 @@ impl<'a> Scanner<'a> {
         self.src.byte(self.pos + offset)
     }
 
+    fn col(&self) -> u32 {
+        (self.pos - self.line_base) as u32
+    }
+
     fn mark(&self) -> Mark {
         Mark {
             pos: self.pos as u32,
             line: self.line,
-            col: self.col,
+            col: self.col(),
         }
     }
 
     /// Moves over ASCII characters that aren't line breaks.
     fn skip(&mut self, count: usize) {
         self.pos += count;
-        self.col += count as u32;
     }
 
-    /// Moves to `end`, over anything but line breaks.
-    fn skip_to(&mut self, end: usize) -> Result<()> {
+    /// Moves to `end`, over anything but line breaks. `is_ascii` may only be true if
+    /// all of it is.
+    fn skip_to(&mut self, end: usize, is_ascii: bool) -> Result<()> {
         let bytes = self.src.bytes;
         if self.src.has_quoted_only && !self.in_quotes {
             let bad = (self.pos..end).find(|&i| text::is_quoted_only(&bytes[i..]));
             if let Some(at) = bad {
                 self.count(at);
-                return Err(SyntaxError {
-                    kind: ErrorKind::Forbidden,
-                    ..self.error(unacceptable(text::char_at(bytes, at).0))
-                });
+                let mut error = self.error(unacceptable(text::char_at(bytes, at).0));
+                error.kind = ErrorKind::Forbidden;
+                return Err(error);
             }
         }
-        self.count(end);
+        if is_ascii {
+            self.pos = end;
+        } else {
+            self.count(end);
+        }
         Ok(())
     }
 
     fn count(&mut self, end: usize) {
         let part = &self.src.bytes[self.pos..end];
-        let mut chars = 0;
-        let mut lead_ef = false;
-        for &b in part {
-            chars += u32::from(b & 0xc0 != 0x80);
-            lead_ef |= b == BOM[0];
+        self.line_base += part.len() - text::char_count(part);
+        if part.contains(&BOM[0]) {
+            let marks = part.windows(3).filter(|w| *w == BOM).count();
+            self.marks += marks as u32;
+            self.line_base += marks;
         }
-        if lead_ef {
-            let marks = part.windows(3).filter(|w| *w == BOM).count() as u32;
-            self.marks += marks;
-            chars -= marks;
-        }
-        self.col += chars;
         self.pos = end;
     }
 
     fn skip_spaces(&mut self) {
-        while self.peek() == b' ' {
-            self.skip(1);
+        if self.peek() == b' ' {
+            self.skip(text::count_spaces(&self.src.bytes[self.pos..]));
         }
     }
 
@@ -332,11 +402,19 @@ impl<'a> Scanner<'a> {
     }
 
     fn skip_line(&mut self) -> Result<()> {
-        let mut end = self.pos;
+        let find = |at| {
+            let is_wanted = |b| (b == 0) | (b == b'\n') | (b == b'\r') | (b >= 0x80);
+            text::find_byte(self.src.bytes, at, is_wanted)
+        };
+        let mut end = find(self.pos);
+        let is_ascii = self.src.byte(end) < 0x80;
         while !self.src.at_line_end(end) {
             end += 1;
+            if self.src.byte(end) < 0x80 {
+                end = find(end);
+            }
         }
-        self.skip_to(end)
+        self.skip_to(end, is_ascii)
     }
 
     fn skip_line_break(&mut self) -> bool {
@@ -344,7 +422,7 @@ impl<'a> Scanner<'a> {
         if length > 0 {
             self.pos += length;
             self.line += 1;
-            self.col = 0;
+            self.line_base = self.pos;
             self.marks = 0;
         }
         length > 0
@@ -352,15 +430,15 @@ impl<'a> Scanner<'a> {
 
     // Errors
 
-    fn error(&self, problem: impl Into<Cow<'static, str>>) -> SyntaxError {
+    fn error(&self, problem: impl Into<Cow<'static, str>>) -> Box<SyntaxError> {
         SyntaxError::new(self.mark(), problem)
     }
 
-    fn error_at(&self, offset: usize, before: &str) -> SyntaxError {
+    fn error_at(&self, offset: usize, before: &str) -> Box<SyntaxError> {
         self.error(format!("{before}{}", self.src.repr(self.pos + offset)))
     }
 
-    fn error_here(&self, before: &str) -> SyntaxError {
+    fn error_here(&self, before: &str) -> Box<SyntaxError> {
         self.error_at(0, before)
     }
 
@@ -376,31 +454,32 @@ impl<'a> Scanner<'a> {
                 .unwrap_or(false)
     }
 
-    fn is_too_long(&self, key: PossibleKey) -> bool {
+    fn is_too_long(&self, key: &PossibleKey) -> bool {
         key.mark.line != self.line
-            || self.col + self.marks - (key.mark.col + key.marks_before) > MAX_KEY_LENGTH
+            || self.col() + self.marks - (key.mark.col + key.marks_before) > MAX_KEY_LENGTH
     }
 
+    #[inline]
     fn drop_old_keys(&mut self) -> Result<()> {
-        while let Some(&key) = self.short_keys.keys.front() {
-            if !self.is_too_long(key) {
-                break;
-            }
+        while let Some(key) = self.short_keys.first()
+            && self.is_too_long(key)
+        {
             if key.required {
                 return Err(self.error("could not find expected ':'"));
             }
-            self.short_keys.keys.pop_front();
+            self.short_keys.drop_first();
         }
         Ok(())
     }
 
     /// Long keys can't have a line that isn't indented enough (D9).
     fn drop_unindented_keys(&mut self) {
-        while let Some(&key) = self.long_keys.keys.front() {
+        while let Some(key) = self.long_keys.first() {
             if self.low_line <= key.mark.line || !self.is_too_long(key) {
                 break;
             }
-            self.long_keys.keys.pop_front();
+            self.long_keys.drop_first();
+            self.has_unused_marks = true;
         }
     }
 
@@ -410,16 +489,16 @@ impl<'a> Scanner<'a> {
             let key = PossibleKey {
                 level: self.flow_level,
                 token: self.tokens.len(),
-                required: self.flow_level == 0 && self.indent == i64::from(self.col),
+                required: self.flow_level == 0 && self.indent == i64::from(self.col()),
                 mark: self.mark(),
                 marks_before: self.marks,
             };
             if self.is_long_key_level(self.flow_level) {
                 self.tokens
                     .push(Token::new(Kind::MaybeKey, key.mark, key.mark));
-                self.long_keys.keys.push_back(key);
+                self.long_keys.keys.push(key);
             } else {
-                self.short_keys.keys.push_back(key);
+                self.short_keys.keys.push(key);
             }
         }
         Ok(())
@@ -427,12 +506,13 @@ impl<'a> Scanner<'a> {
 
     fn remove_possible_key(&mut self) -> Result<()> {
         if self.long_keys.at_level(self.flow_level).is_some() {
-            self.long_keys.keys.pop_back();
+            self.long_keys.drop_last();
+            self.has_unused_marks = true;
         } else if let Some(key) = self.short_keys.at_level(self.flow_level) {
             if key.required {
                 return Err(self.error("could not find expected ':'"));
             }
-            self.short_keys.keys.pop_back();
+            self.short_keys.drop_last();
         }
         Ok(())
     }
@@ -440,23 +520,31 @@ impl<'a> Scanner<'a> {
     /// Adds the tokens for the possible key before a `:`, if there is one.
     fn use_possible_key(&mut self) -> bool {
         if let Some(key) = self.long_keys.at_level(self.flow_level) {
-            self.long_keys.keys.pop_back();
+            self.long_keys.drop_last();
             self.tokens[key.token].kind = Kind::Key;
             return true;
         }
         let Some(key) = self.short_keys.at_level(self.flow_level) else {
             return false;
         };
-        self.short_keys.keys.pop_back();
+        self.short_keys.drop_last();
         // Not many tokens have to move, because a short key has few.
         steps::add(self.tokens.len() - key.token);
         let token = Token::new(Kind::Key, key.mark, key.mark);
-        self.tokens.insert(key.token, token);
         if self.flow_level == 0 && self.add_indent(key.mark.col) {
-            let token = Token::new(Kind::BlockMappingStart, key.mark, key.mark);
-            self.tokens.insert(key.token, token);
+            let start = Token::new(Kind::BlockMappingStart, key.mark, key.mark);
+            self.insert_tokens(key.token, [start, token]);
+        } else {
+            self.insert_tokens(key.token, [token]);
         }
         true
+    }
+
+    fn insert_tokens<const N: usize>(&mut self, at: usize, tokens: [Token; N]) {
+        let end = self.tokens.len();
+        self.tokens.extend(tokens);
+        self.tokens.copy_within(at..end, at + N);
+        self.tokens[at..at + N].copy_from_slice(&tokens);
     }
 
     fn unwind_indent(&mut self, column: i64) {
@@ -484,13 +572,13 @@ impl<'a> Scanner<'a> {
 
     fn fetch_more(&mut self) -> Result<()> {
         if self.src.compat {
-            self.scan_to_next_token();
+            self.scan_to_next_token()?;
         } else {
             self.scan_to_next_token_fixed()?;
         }
         self.drop_old_keys()?;
-        self.unwind_indent(i64::from(self.col));
-        let first_column = self.col == 0;
+        self.unwind_indent(i64::from(self.col()));
+        let first_column = self.col() == 0;
         let in_flow = self.flow_level != 0;
         match self.peek() {
             0 => self.fetch_stream_end(),
@@ -529,7 +617,7 @@ impl<'a> Scanner<'a> {
                 )))
             }
         }?;
-        if !self.src.compat {
+        if !self.src.compat && self.flow_level != 0 {
             self.note_low_lines();
         }
         Ok(())
@@ -581,21 +669,17 @@ impl<'a> Scanner<'a> {
 
     // White space and comments between tokens
 
-    fn scan_to_next_token(&mut self) {
+    fn scan_to_next_token(&mut self) -> Result<()> {
         if self.pos == 0 && self.src.starts_with_bom(0) {
             self.count(BOM.len());
         }
         loop {
             self.skip_spaces();
             if self.peek() == b'#' {
-                let mut end = self.pos;
-                while !self.src.at_line_end(end) {
-                    end += 1;
-                }
-                self.count(end);
+                self.skip_line()?;
             }
             if !self.skip_line_break() {
-                return;
+                return Ok(());
             }
             if self.flow_level == 0 {
                 self.allow_simple_key = true;
@@ -613,7 +697,7 @@ impl<'a> Scanner<'a> {
             let mut tab: Option<Mark> = None;
             loop {
                 match self.peek() {
-                    b' ' => self.skip(1),
+                    b' ' => self.skip_spaces(),
                     b'\t' => {
                         if tab.is_none() && self.only_spaces_before() {
                             tab = Some(self.mark());
@@ -641,7 +725,7 @@ impl<'a> Scanner<'a> {
                 self.skip_line()?;
             }
             if !self.skip_line_break() {
-                if self.flow_level != 0 && i64::from(self.col) <= self.indent {
+                if self.flow_level != 0 && i64::from(self.col()) <= self.indent {
                     self.low_line = self.line + 1;
                 }
                 self.drop_unindented_keys();
@@ -661,7 +745,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn is_skippable_bom(&mut self) -> bool {
-        if self.col != 0 || !self.src.starts_with_bom(self.pos) {
+        if self.col() != 0 || !self.src.starts_with_bom(self.pos) {
             return false;
         }
         match self.last().map(|t| t.kind) {
@@ -672,8 +756,10 @@ impl<'a> Scanner<'a> {
     }
 
     /// At `---` or `...`, or a byte order mark that belongs to one or to the end.
+    #[inline]
     fn at_document_edge(&mut self) -> bool {
-        self.col == 0
+        matches!(self.peek(), b'-' | b'.' | 0xef)
+            && self.col() == 0
             && (self.src.at_document_marker(self.pos)
                 || self.flow_level == 0 && self.bom_before_edge())
     }
@@ -715,9 +801,10 @@ impl<'a> Scanner<'a> {
 
     /// D9, for lines inside a scalar.
     fn note_low_lines(&mut self) {
-        let Some(&token) = self.last() else { return };
-        if self.flow_level == 0 || token.kind != Kind::Scalar || token.start.line == token.end.line
-        {
+        let Some(&token) = self.tokens.last() else {
+            return;
+        };
+        if token.kind != Kind::Scalar || token.start.line == token.end.line {
             return;
         }
         let mut at = token.start.at();
@@ -750,7 +837,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn push_block_start(&mut self, kind: Kind) {
-        if self.add_indent(self.col) {
+        if self.add_indent(self.col()) {
             let mark = self.mark();
             self.tokens.push(Token::new(kind, mark, mark));
         }
@@ -760,8 +847,9 @@ impl<'a> Scanner<'a> {
         self.unwind_indent(-1);
         self.remove_possible_key()?;
         self.allow_simple_key = false;
-        self.short_keys.keys.clear();
-        self.long_keys.keys.clear();
+        self.has_unused_marks |= self.long_keys.first().is_some();
+        self.short_keys = PossibleKeys::default();
+        self.long_keys = PossibleKeys::default();
         self.push_indicator(Kind::StreamEnd, 0);
         self.done = true;
         Ok(())
@@ -885,7 +973,7 @@ impl<'a> Scanner<'a> {
         if end == self.pos {
             return Err(self.error_here(PROBLEM));
         }
-        self.skip_to(end)?;
+        self.skip_to(end, false)?;
         if self.src.at_separator(self.pos) {
             Ok(())
         } else {
@@ -917,10 +1005,9 @@ impl<'a> Scanner<'a> {
             return Err(self.error_here("expected a digit, but found "));
         }
         if self.src.config && digits > MAX_DIGITS {
-            return Err(SyntaxError {
-                kind: ErrorKind::HugeNumber,
-                ..self.error("number is too long")
-            });
+            let mut error = self.error("number is too long");
+            error.kind = ErrorKind::HugeNumber;
+            return Err(error);
         }
         self.skip(digits);
         Ok(())
@@ -972,7 +1059,7 @@ impl<'a> Scanner<'a> {
         if end == self.pos {
             return Err(self.error_here("expected alphabetic or numeric character, but found "));
         }
-        self.skip_to(end)?;
+        self.skip_to(end, false)?;
         let ends_well = self.src.at_blank(self.pos)
             || matches!(
                 self.peek(),
@@ -1122,22 +1209,24 @@ impl<'a> Scanner<'a> {
 
     fn scan_quoted(&mut self, style: Style) -> Result<Token> {
         let double = style == Style::Double;
+        let stops = if double {
+            &DOUBLE_QUOTED_STOPS
+        } else {
+            &SINGLE_QUOTED_STOPS
+        };
         let mut token = Token::new(Kind::Scalar, self.mark(), self.mark());
         token.style = style;
         token.verbatim = true;
         token.empty = true;
         self.skip(1);
         loop {
-            let mut end = self.pos;
-            loop {
-                match self.src.byte(end) {
-                    0 | b' ' | b'\t' | b'\r' | b'\n' | b'\'' | b'"' | b'\\' => break,
-                    0xc2 | 0xe2 if self.src.line_break(end) > 0 => break,
-                    _ => end += 1,
-                }
+            let mut end = self.src.find(self.pos, stops);
+            let is_ascii = self.src.byte(end) < 0x80;
+            while self.src.byte(end) >= 0x80 && self.src.line_break(end) == 0 {
+                end = self.src.find(end + 1, stops);
             }
             if end > self.pos {
-                self.skip_to(end)?;
+                self.skip_to(end, is_ascii)?;
                 token.empty = false;
             }
             match self.peek() {
@@ -1154,22 +1243,12 @@ impl<'a> Scanner<'a> {
                     token.verbatim = false;
                     token.empty &= !self.scan_escape()?;
                 }
-                b'\'' | b'"' | b'\\' => {
-                    self.skip(1);
-                    token.empty = false;
-                }
+                0 => return Err(self.error("found unexpected end of stream")),
                 _ => {
+                    self.skip_line_break();
                     token.empty = false;
-                    while matches!(self.peek(), b' ' | b'\t') {
-                        self.skip(1);
-                    }
-                    if self.peek() == 0 {
-                        return Err(self.error("found unexpected end of stream"));
-                    }
-                    if self.skip_line_break() {
-                        token.verbatim = false;
-                        self.scan_quoted_breaks()?;
-                    }
+                    token.verbatim = false;
+                    self.scan_quoted_breaks()?;
                 }
             }
         }
@@ -1238,19 +1317,19 @@ impl<'a> Scanner<'a> {
             if self.peek() == b'#' {
                 break;
             }
-            let end = self.plain_run_end(in_flow);
+            let (end, is_ascii) = self.plain_run_end(in_flow);
             if end == self.pos {
                 break;
             }
             self.allow_simple_key = false;
-            self.skip_to(end)?;
+            self.skip_to(end, is_ascii)?;
             token.end = self.mark();
             let more = if self.src.compat {
                 self.scan_plain_spaces()
             } else {
                 self.scan_plain_spaces_fixed(indent)
             };
-            if !more || !in_flow && i64::from(self.col) < indent {
+            if !more || !in_flow && i64::from(self.col()) < indent {
                 break;
             }
         }
@@ -1259,11 +1338,20 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
-    fn plain_run_end(&self, in_flow: bool) -> usize {
+    /// Where a part of a plain scalar ends, and whether it is all ASCII. It may have
+    /// single spaces, because most scalars with spaces only have those.
+    fn plain_run_end(&self, in_flow: bool) -> (usize, bool) {
+        let stops = if in_flow {
+            &FLOW_PLAIN_STOPS
+        } else {
+            &PLAIN_STOPS
+        };
+        let mut is_ascii = true;
         let mut end = self.pos;
         loop {
+            end = self.src.find(end, stops);
             match self.src.byte(end) {
-                0 | b' ' | b'\t' | b'\r' | b'\n' => break,
+                b' ' if !stops[usize::from(self.src.byte(end + 1))] => {}
                 b':' => {
                     let next = end + 1;
                     if self.src.at_blank(next)
@@ -1272,14 +1360,19 @@ impl<'a> Scanner<'a> {
                         break;
                     }
                 }
-                b',' | b'[' | b']' | b'{' | b'}' if in_flow => break,
-                b'?' if in_flow && self.src.compat => break,
-                0xc2 | 0xe2 if self.src.line_break(end) > 0 => break,
-                _ => {}
+                b'#' => {}
+                b'?' if !self.src.compat => {}
+                0x80.. => {
+                    if self.src.line_break(end) > 0 {
+                        break;
+                    }
+                    is_ascii = false;
+                }
+                _ => break,
             }
             end += 1;
         }
-        end
+        (end, is_ascii)
     }
 
     /// Moves past the space after a part of a plain scalar. Returns whether the
@@ -1313,14 +1406,14 @@ impl<'a> Scanner<'a> {
         self.allow_simple_key = true;
         while !self.at_document_edge() {
             match self.peek() {
-                b' ' => self.skip(1),
+                b' ' => self.skip_spaces(),
                 b'\t' => {
                     let mut end = self.pos;
                     while matches!(self.src.byte(end), b' ' | b'\t') {
                         end += 1;
                     }
                     if !self.src.at_line_end(end)
-                        && i64::from(self.col) < indent
+                        && i64::from(self.col()) < indent
                         && self.only_spaces_before()
                     {
                         // Not indented enough. scan_to_next_token_fixed reports it.
@@ -1358,15 +1451,15 @@ impl<'a> Scanner<'a> {
         } else {
             let max_indent;
             (has_breaks, max_indent, token.end) = self.scan_block_indentation();
-            token.unindented = !self.src.compat && self.indent == -1 && max_indent == 0;
-            indent = if token.unindented {
+            let is_unindented = !self.src.compat && self.indent == -1 && max_indent == 0;
+            indent = if is_unindented {
                 0
             } else {
                 min_indent.max(i64::from(max_indent))
             };
         }
         token.empty = !(keep && has_breaks);
-        while i64::from(self.col) == indent && !self.block_scalar_ends(indent) {
+        while i64::from(self.col()) == indent && !self.block_scalar_ends(indent) {
             token.empty = false;
             self.skip_line()?;
             self.skip_line_break();
@@ -1421,7 +1514,7 @@ impl<'a> Scanner<'a> {
         let mut end = self.mark();
         loop {
             self.skip_spaces();
-            max_indent = max_indent.max(self.col);
+            max_indent = max_indent.max(self.col());
             if !self.skip_line_break() {
                 return (found, max_indent, end);
             }
@@ -1434,9 +1527,9 @@ impl<'a> Scanner<'a> {
         let mut found = false;
         let mut end = self.mark();
         loop {
-            while i64::from(self.col) < indent && self.peek() == b' ' {
-                self.skip(1);
-            }
+            let missing = usize::try_from(indent - i64::from(self.col())).unwrap_or(0);
+            let rest = &self.src.bytes[self.pos..];
+            self.skip(text::count_spaces(&rest[..missing.min(rest.len())]));
             if !self.skip_line_break() {
                 return (found, end);
             }
@@ -1447,13 +1540,13 @@ impl<'a> Scanner<'a> {
 }
 
 impl SyntaxError {
-    pub fn new(mark: Mark, problem: impl Into<Cow<'static, str>>) -> Self {
-        SyntaxError {
+    pub fn new(mark: Mark, problem: impl Into<Cow<'static, str>>) -> Box<Self> {
+        Box::new(SyntaxError {
             line: mark.line,
             col: mark.col,
             problem: problem.into().into_owned().into_bytes(),
             kind: ErrorKind::Syntax,
-        }
+        })
     }
 }
 
@@ -1493,22 +1586,16 @@ mod tests {
     /// The tokens as `name line:column-line:column`, and whether an error follows.
     fn scan(text: &str, compat: bool) -> (Vec<String>, bool) {
         let bytes = [text.as_bytes(), b"\0"].concat();
-        let mut scanner = Scanner::new(Source::new(&bytes, compat));
-        let mut tokens = Vec::new();
-        loop {
-            match scanner.token(tokens.len()) {
-                Ok(Some(t)) => {
-                    let (from, to) = (t.start, t.end);
-                    let place = format!("{}:{}-{}:{}", from.line, from.col, to.line, to.col);
-                    tokens.push(format!("{:?} {place}", t.kind));
-                }
-                Ok(None) => return (tokens, false),
-                Err(error) => {
-                    assert_eq!(scanner.token(tokens.len()).unwrap_err(), error);
-                    return (tokens, true);
-                }
-            }
-        }
+        let scan = super::scan(Source::new(&bytes, compat));
+        let describe = |t: &Token| {
+            let (from, to) = (t.start, t.end);
+            let place = format!("{}:{}-{}:{}", from.line, from.col, to.line, to.col);
+            format!("{:?} {place}", t.kind)
+        };
+        (
+            scan.tokens.iter().map(describe).collect(),
+            scan.error.is_some(),
+        )
     }
 
     #[test]
@@ -1580,6 +1667,6 @@ mod tests {
 
     #[test]
     fn size_of_token() {
-        assert!(size_of::<Token>() <= 36, "{}", size_of::<Token>());
+        assert!(size_of::<Token>() <= 32, "{}", size_of::<Token>());
     }
 }

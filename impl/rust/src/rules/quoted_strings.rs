@@ -4,9 +4,9 @@ use super::{Outcome, Report, TokenRule, View};
 use crate::pattern::Pattern;
 use crate::resolver::{Implicit, resolve};
 use crate::scalar;
-use crate::scanner::{Scanner, Source};
+use crate::scanner::{Source, scan};
 use crate::text;
-use crate::token::{Kind, Style, Token};
+use crate::token::{Kind, Kinds, Style, Token};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuoteType {
@@ -79,9 +79,19 @@ impl<'o> Rule<'o> {
     }
 }
 
-impl TokenRule for Rule<'_> {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
-        let token = &view.token;
+impl<'a> TokenRule<'a> for Rule<'_> {
+    fn kinds(&self) -> Kinds {
+        Kinds::of(&[
+            Kind::FlowMappingStart,
+            Kind::FlowSequenceStart,
+            Kind::FlowMappingEnd,
+            Kind::FlowSequenceEnd,
+            Kind::Scalar,
+        ])
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
+        let token = view.token;
         match token.kind {
             Kind::FlowMappingStart | Kind::FlowSequenceStart => self.flow_level += 1,
             Kind::FlowMappingEnd | Kind::FlowSequenceEnd => self.flow_level -= 1,
@@ -129,10 +139,13 @@ impl TokenRule for Rule<'_> {
                 Kind::Key => "key",
                 _ => "value",
             };
-            let mut text = format!("string {node} is {wrong}");
-            if wrong.ends_with("with") {
-                text += &format!(" {} quotes", options.quote_type.name());
-            }
+            let (kind, end) = if wrong.ends_with("with") {
+                (options.quote_type.name(), " quotes")
+            } else {
+                ("", "")
+            };
+            let space = if kind.is_empty() { "" } else { " " };
+            let text = format_args!("string {node} is {wrong}{space}{kind}{end}");
             report.add_at(token.start, text);
         }
         Ok(())
@@ -141,7 +154,7 @@ impl TokenRule for Rule<'_> {
 
 impl Rule<'_> {
     fn needs_quotes(&self, view: &View, value: &[u8]) -> bool {
-        let token = &view.token;
+        let token = view.token;
         if !view.src.compat && has_special_space(value) {
             return true;
         }
@@ -165,7 +178,7 @@ fn has_special_space(value: &[u8]) -> bool {
 }
 
 fn has_escaped_line_break(view: &View) -> bool {
-    let token = &view.token;
+    let token = view.token;
     if token.start.line == token.end.line {
         return false;
     }
@@ -176,19 +189,14 @@ fn has_escaped_line_break(view: &View) -> bool {
 /// Whether the value would be the same without quotes.
 fn is_plain(value: &[u8], compat: bool) -> bool {
     let bytes = [b"key: ", value, b"\0"].concat();
-    let mut scanner = Scanner::new(Source::new(&bytes, compat));
+    let scan = scan(Source::new(&bytes, compat));
     // Before the value: stream start, mapping start, key, scalar, colon.
-    for index in 0..5 {
-        if scanner.token(index).is_err() {
-            return false;
-        }
-    }
-    let (Ok(Some(first)), Ok(Some(second))) = (scanner.token(5), scanner.token(6)) else {
+    let [_, _, _, _, _, first, second, ..] = scan.tokens.as_slice() else {
         return false;
     };
     first.is_plain_scalar()
         && second.kind == Kind::BlockEnd
-        && match scalar::value(&first, &scanner.src) {
+        && match scalar::value(first, &scan.src) {
             Cow::Borrowed(text) => text == value,
             Cow::Owned(text) => text == value,
         }

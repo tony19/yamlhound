@@ -60,6 +60,32 @@ pub fn find(text: &[u8], wanted: &[u8]) -> Option<usize> {
     text.windows(wanted.len()).position(|w| w == wanted)
 }
 
+/// The place of the first byte from `at` on that is `wanted`, or the length.
+///
+/// Tests 16 bytes at once, in a way that the compiler can turn into vector code. For
+/// that, `wanted` must not branch: it needs `|` and `&` instead of `||` and `&&`.
+#[inline(always)]
+pub fn find_byte(text: &[u8], mut at: usize, wanted: impl Fn(u8) -> bool) -> usize {
+    let (groups, _) = text[at..].as_chunks::<16>();
+    for group in groups {
+        if group.iter().fold(false, |found, &b| found | wanted(b)) {
+            break;
+        }
+        at += group.len();
+    }
+    let rest = &text[at..];
+    at + rest.iter().position(|&b| wanted(b)).unwrap_or(rest.len())
+}
+
+/// How many spaces the text starts with. Tests 8 at once, because lines are often
+/// indented by more than that.
+#[inline]
+pub fn count_spaces(text: &[u8]) -> usize {
+    let (groups, _) = text.as_chunks::<8>();
+    let count = 8 * groups.iter().take_while(|&g| g == b"        ").count();
+    count + text[count..].iter().take_while(|&&b| b == b' ').count()
+}
+
 fn is_surrogate(c: u32) -> bool {
     (0xd800..0xe000).contains(&c)
 }
@@ -154,15 +180,19 @@ pub fn push_message(out: &mut Vec<u8>, text: &[u8]) {
 
 fn push_surrogates(out: &mut Vec<u8>, text: &[u8], write: impl Fn(&mut Vec<u8>, u32)) {
     let mut done = 0;
-    for at in 0..text.len() {
-        if text[at] == 0xed && at >= done {
-            let (c, len) = char_at(text, at);
-            if is_surrogate(c) {
-                out.extend(&text[done..at]);
-                write(out, c);
-                done = (at + len).min(text.len());
-            }
+    let mut at = 0;
+    loop {
+        at = find_byte(text, at, |b| b == 0xed);
+        if at == text.len() {
+            break;
         }
+        let (c, len) = char_at(text, at);
+        if is_surrogate(c) {
+            out.extend(&text[done..at]);
+            write(out, c);
+            done = (at + len).min(text.len());
+        }
+        at = (at + len).min(text.len());
     }
     out.extend(&text[done..]);
 }
@@ -197,31 +227,40 @@ pub fn to_os(text: &[u8]) -> Option<Vec<u8>> {
 /// The first character that YAML forbids: its position and code. With `fixed`,
 /// the ones that are allowed in quotes only (F14) are let through.
 pub fn first_forbidden(text: &[u8], fixed: bool) -> Option<(usize, u32)> {
-    let mut at = 0;
+    let is_suspect = |b: u8| {
+        let is_space = (b == b'\t') | (b == b'\n') | (b == b'\r');
+        (b < 0x20) & !is_space | (b >= 0x7f)
+    };
+    let mut at = find_byte(text, 0, is_suspect);
     while at < text.len() {
-        let b = text[at];
-        let suspect = match b {
-            b'\t' | b'\n' | b'\r' => false,
+        let is_forbidden = match text[at] {
             0..0x20 => true,
             0x7f => !fixed,
-            0xc2 => !fixed && (0x80..0xa0).contains(&text[at + 1]) && text[at + 1] != 0x85,
+            0xc2 => !fixed && is_quoted_only(&text[at..]),
             0xed => text[at + 1] >= 0xa0,
             0xef => text[at + 1] == 0xbf && text[at + 2] >= 0xbe,
             _ => false,
         };
-        if suspect {
+        if is_forbidden {
             return Some((at, char_at(text, at).0));
         }
         at += 1;
+        // Bytes that aren't ASCII come in groups.
+        if text.get(at).is_some_and(|&b| b < 0x7f) {
+            at = find_byte(text, at, is_suspect);
+        }
     }
     None
 }
 
 /// Whether the text has characters that fixed mode allows in quotes only.
 pub fn has_quoted_only(text: &[u8]) -> bool {
-    text.iter()
-        .enumerate()
-        .any(|(i, &b)| b == 0x7f || b == 0xc2 && is_quoted_only(&text[i..]))
+    let is_suspect = |b: u8| (b == 0x7f) | (b == 0xc2);
+    let mut at = find_byte(text, 0, is_suspect);
+    while at < text.len() && !is_quoted_only(&text[at..]) {
+        at = find_byte(text, at + 1, is_suspect);
+    }
+    at < text.len()
 }
 
 /// Whether the text starts with a character of F14: DEL or U+0080 to U+009F,

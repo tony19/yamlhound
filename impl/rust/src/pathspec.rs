@@ -32,6 +32,9 @@ enum Op {
 #[derive(Clone, Debug)]
 struct Pattern {
     ops: Vec<Op>,
+    /// Text that is in every path that matches. Most paths don't have it, and
+    /// looking for it is much faster than running the program.
+    literal: Vec<u8>,
     include: bool,
 }
 
@@ -61,10 +64,13 @@ impl PathSpec {
         let path = path
             .strip_prefix(b"/")
             .unwrap_or_else(|| path.strip_prefix(b"./").unwrap_or(path));
-        let path: Vec<u32> = text::chars(path).collect();
+        let chars: Vec<u32> = text::chars(path).collect();
         let mut in_directory_include = None;
         for pattern in self.patterns.iter().rev() {
-            match pattern.find(&path) {
+            if !contains(path, &pattern.literal) {
+                continue;
+            }
+            match pattern.find(&chars) {
                 Some(false) => return pattern.include,
                 Some(true) if in_directory_include.is_none() => {
                     in_directory_include = Some(pattern.include);
@@ -74,6 +80,10 @@ impl PathSpec {
         }
         in_directory_include.unwrap_or(false)
     }
+}
+
+fn contains(text: &[u8], part: &[u8]) -> bool {
+    part.is_empty() || text::find(text, part).is_some()
 }
 
 const SLASH: u32 = b'/' as u32;
@@ -124,7 +134,7 @@ impl Pattern {
         }
         segments.dedup_by(|a, b| *a == b"**" && *b == b"**");
 
-        let mut program = Program { ops: Vec::new() };
+        let mut program = Program::default();
         match segments.as_slice() {
             [b"**"] if !is_directory => program.anywhere(not(NEWLINE), false),
             [b"**", b"*"] => program.anywhere(not(NEWLINE), false),
@@ -133,6 +143,7 @@ impl Pattern {
         }
         Ok(Pattern {
             ops: program.ops,
+            literal: program.literal,
             include,
         })
     }
@@ -172,8 +183,11 @@ impl Pattern {
     }
 }
 
+#[derive(Default)]
 struct Program {
     ops: Vec<Op>,
+    /// The longest text without wildcards in a segment.
+    literal: Vec<u8>,
 }
 
 impl Program {
@@ -267,14 +281,19 @@ impl Program {
         let segment: Vec<u32> = text::chars(segment).collect();
         let is = |at: usize, c: char| segment.get(at) == Some(&u32::from(c));
         let mut is_valid = true;
+        let mut literal = Vec::new();
         let mut at = 0;
         while at < segment.len() {
             let c = segment[at];
             at += 1;
+            if matches!(char::from_u32(c), Some('*' | '?' | '[')) {
+                self.keep_longest(std::mem::take(&mut literal));
+            }
             match char::from_u32(c) {
                 Some('\\') => {
                     let &escaped = segment.get(at).ok_or(Unusable::Invalid)?;
                     self.ops.push(only(escaped));
+                    text::push_char(&mut literal, escaped);
                     at += 1;
                 }
                 Some('*') => self.repeat(not(SLASH), false),
@@ -294,10 +313,20 @@ impl Program {
                     });
                     at = end + 1;
                 }
-                _ => self.ops.push(only(c)),
+                _ => {
+                    self.ops.push(only(c));
+                    text::push_char(&mut literal, c);
+                }
             }
         }
+        self.keep_longest(literal);
         Ok(is_valid)
+    }
+
+    fn keep_longest(&mut self, literal: Vec<u8>) {
+        if literal.len() > self.literal.len() {
+            self.literal = literal;
+        }
     }
 }
 

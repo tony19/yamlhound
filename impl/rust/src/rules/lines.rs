@@ -2,7 +2,7 @@
 //! `new-line-at-end-of-file`, `new-lines` and `trailing-spaces`.
 
 use super::{Crash, Int, Line, LineRule, Outcome, Report};
-use crate::scanner::{Scanner, Source};
+use crate::scanner::{Source, scan};
 use crate::text;
 use crate::token::Kind;
 
@@ -26,7 +26,7 @@ impl LineRule for &EmptyLines {
             return Ok(());
         }
         let mut before = &buffer[..line.start];
-        let mut blank_lines = 0;
+        let mut blank_lines = 0i64;
         for line_break in [&b"\r\n"[..], b"\n"] {
             while let Some(shorter) = before.strip_suffix(line_break) {
                 blank_lines += 1;
@@ -44,8 +44,8 @@ impl LineRule for &EmptyLines {
             }
             max = self.max_end;
         }
-        if blank_lines > max.value {
-            let text = format!("too many blank lines ({blank_lines} > {max})");
+        if i128::from(blank_lines) > max.value {
+            let text = format_args!("too many blank lines ({blank_lines} > {max})");
             report.add(line.number, 1, text);
         }
         Ok(())
@@ -66,8 +66,8 @@ impl LineRule for &LineLength {
         if content.len() as i128 <= max.value {
             return Ok(());
         }
-        let length = text::char_count(content) as i128;
-        if length <= max.value {
+        let length = text::char_count(content);
+        if length as i128 <= max.value {
             return Ok(());
         }
         if (self.allow_non_breakable_words || self.allow_non_breakable_inline_mappings)
@@ -75,7 +75,7 @@ impl LineRule for &LineLength {
         {
             return Ok(());
         }
-        let text = format!("line too long ({length} > {max} characters)");
+        let text = format_args!("line too long ({length} > {max} characters)");
         report.add(line.number, max.value + 1, text);
         Ok(())
     }
@@ -108,13 +108,10 @@ impl LineLength {
 /// Whether the line is a mapping whose value has no spaces.
 fn has_unbreakable_value(line: &Line, content: &[u8]) -> bool {
     let bytes = [content, b"\0"].concat();
-    let mut scanner = Scanner::new(Source::new(&bytes, line.src.compat));
+    let scan = scan(Source::new(&bytes, line.src.compat));
     let mut in_mapping = false;
     let mut after_colon = false;
-    for index in 0.. {
-        let Ok(Some(token)) = scanner.token(index) else {
-            break;
-        };
+    for token in &scan.tokens {
         if after_colon && token.kind == Kind::Scalar {
             let value = text::char_offset(content, token.start.col as usize);
             return !content[value..].contains(&b' ');

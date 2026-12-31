@@ -20,3 +20,14 @@ codegen-units = 1
 panic = "abort"
 overflow-checks = true
 strip = true
+
+# The default build without overflow checks, for docs/specs/benchmarks.md.
+[profile.unchecked]
+inherits = "release"
+overflow-checks = false
+
+# For profilers, which need the names of functions.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

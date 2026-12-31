@@ -2,6 +2,8 @@
 //! docs/notes/design.md explains how it works.
 
 mod args;
+#[doc(hidden)]
+pub mod bench;
 pub mod cli;
 mod config;
 mod decode;

@@ -19,8 +19,11 @@ impl CommentRule for &Comments {
                 ..Mark::default()
             };
             if distance(comment.src, comment.before.end, pos) < min.value {
-                let text = format!("too few spaces before comment: expected {min}");
-                report.add(comment.line, comment.column, text);
+                report.add(
+                    comment.line,
+                    comment.column,
+                    format_args!("too few spaces before comment: expected {min}"),
+                );
             }
         }
         if !self.require_starting_space {
@@ -41,7 +44,7 @@ pub struct CommentsIndentation;
 
 impl CommentRule for CommentsIndentation {
     fn check(&self, comment: &Comment, report: &mut Report) {
-        let before = &comment.before;
+        let before = comment.before;
         let is_first = before.kind == Kind::StreamStart;
         if !is_first && before.end.line + 1 == comment.line {
             return;

@@ -2,7 +2,7 @@
 
 use super::{Outcome, Report, TokenRule, View, with_value};
 use crate::resolver::{split_while, strip_sign};
-use crate::token::{Kind, Style, yaml_version};
+use crate::token::{Kind, Kinds, Style, yaml_version};
 
 #[derive(Clone, Debug)]
 pub struct FloatValues {
@@ -43,8 +43,12 @@ fn is_scientific(text: &[u8]) -> bool {
     }
 }
 
-impl TokenRule for &FloatValues {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
+impl<'a> TokenRule<'a> for &FloatValues {
+    fn kinds(&self) -> Kinds {
+        Kinds::of(&[Kind::Scalar])
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
         let Some(value) = view.untagged_plain_scalar() else {
             return Ok(());
         };
@@ -80,8 +84,12 @@ pub struct OctalValues {
     pub forbid_explicit: bool,
 }
 
-impl TokenRule for &OctalValues {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
+impl<'a> TokenRule<'a> for &OctalValues {
+    fn kinds(&self) -> Kinds {
+        Kinds::of(&[Kind::Scalar])
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
         let Some(value) = view.untagged_plain_scalar() else {
             return Ok(());
         };
@@ -96,7 +104,7 @@ impl TokenRule for &OctalValues {
             }
             _ => return Ok(()),
         };
-        let token = &view.token;
+        let token = view.token;
         report.add(
             token.start.line + 1,
             token.end.col + 1,
@@ -111,6 +119,16 @@ pub const TRUTHY: [&str; 18] = [
     "YES", "Yes", "yes", "NO", "No", "no", "ON", "On", "on", "OFF", "Off", "off", "TRUE", "True",
     "true", "FALSE", "False", "false",
 ];
+
+/// Whether the text is in `TRUTHY`, without going through the list.
+fn is_truthy(text: &[u8], is_1_2: bool) -> bool {
+    match text {
+        b"TRUE" | b"True" | b"true" | b"FALSE" | b"False" | b"false" => true,
+        b"YES" | b"Yes" | b"yes" | b"NO" | b"No" | b"no" => !is_1_2,
+        b"ON" | b"On" | b"on" | b"OFF" | b"Off" | b"off" => !is_1_2,
+        _ => false,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Truthy {
@@ -137,28 +155,33 @@ impl<'o> TruthyRule<'o> {
     }
 }
 
-impl TokenRule for TruthyRule<'_> {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
-        let token = &view.token;
+impl<'a> TokenRule<'a> for TruthyRule<'_> {
+    fn kinds(&self) -> Kinds {
+        Kinds::of(&[Kind::Scalar, Kind::DocumentEnd, Kind::Directive])
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
+        let token = view.token;
         if token.kind == Kind::DocumentEnd {
             self.is_1_2 = false;
             self.fixed_is_1_2 = None;
-        } else if token.style == Style::YamlDirective {
-            self.is_1_2 = yaml_version(token, view.src.bytes) == (b"1", b"2");
+            return Ok(());
         }
-        if !self.options.check_keys && view.prev_is(&[Kind::Key]) {
+        if token.style == Style::YamlDirective {
+            self.is_1_2 = yaml_version(token, view.src.bytes) == (b"1", b"2");
+            return Ok(());
+        }
+        if !self.options.check_keys && view.prev_is(const { Kinds::of(&[Kind::Key]) }) {
             return Ok(());
         }
         let Some(value) = view.untagged_plain_scalar() else {
             return Ok(());
         };
         let is_1_2 = *self.fixed_is_1_2.get_or_insert(self.is_1_2);
-        let truthy = if is_1_2 { &TRUTHY[12..] } else { &TRUTHY[..] };
         let allowed = &self.options.allowed_values;
-        if truthy.iter().any(|t| t.as_bytes() == &*value) && !allowed.iter().any(|a| **a == *value)
-        {
+        if is_truthy(&value, is_1_2) && !allowed.iter().any(|a| **a == *value) {
             let allowed = allowed.join(&b", "[..]);
-            let text = [b"truthy value should be one of [", &allowed[..], b"]"].concat();
+            let text = [&b"truthy value should be one of ["[..], &allowed, b"]"];
             report.add_at(token.start, text);
         }
         Ok(())
@@ -168,6 +191,15 @@ impl TokenRule for TruthyRule<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truthy() {
+        for (i, text) in TRUTHY.iter().enumerate() {
+            assert!(is_truthy(text.as_bytes(), false));
+            assert_eq!(is_truthy(text.as_bytes(), true), i >= 12, "{text}");
+        }
+        assert!(!is_truthy(b"tRUE", false) && !is_truthy(b"", false));
+    }
 
     #[test]
     fn floats() {

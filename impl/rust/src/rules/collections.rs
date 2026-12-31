@@ -1,7 +1,7 @@
 //! `braces` and `brackets`.
 
 use super::{Int, Limit, Outcome, Report, TokenRule, View, spaces_after, spaces_before};
-use crate::token::Kind;
+use crate::token::{Kind, Kinds};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forbid {
@@ -56,8 +56,12 @@ pub struct Rule<'o> {
     pub of: &'static Type,
 }
 
-impl TokenRule for Rule<'_> {
-    fn check(&mut self, view: &View, report: &mut Report) -> Outcome {
+impl<'a> TokenRule<'a> for Rule<'_> {
+    fn kinds(&self) -> Kinds {
+        Kinds::of(&[self.of.start, self.of.end])
+    }
+
+    fn check(&mut self, view: &View<'a>, report: &mut Report) -> Outcome {
         let options = self.options;
         let [too_few, too_many, too_few_empty, too_many_empty] = self.of.messages;
         let limit = Limit {
@@ -67,14 +71,14 @@ impl TokenRule for Rule<'_> {
             too_many,
         };
         if view.token.kind == self.of.start {
-            let is_empty = view.next_is(&[self.of.end]);
+            let is_empty = view.next_is(Kinds::of(&[self.of.end]));
             let is_forbidden = match options.forbid {
                 Forbid::Yes => true,
                 Forbid::NonEmpty => !is_empty,
                 Forbid::No => false,
             };
             if is_forbidden {
-                let token = &view.token;
+                let token = view.token;
                 report.add(token.start.line + 1, token.end.col + 1, self.of.forbidden);
             } else if is_empty {
                 let or = |empty: Int, general: Int| if empty.value == -1 { general } else { empty };
@@ -88,7 +92,7 @@ impl TokenRule for Rule<'_> {
             } else {
                 spaces_after(view, limit, report);
             }
-        } else if view.token.kind == self.of.end && !view.prev_is(&[self.of.start]) {
+        } else if view.token.kind == self.of.end && !view.prev_is(Kinds::of(&[self.of.start])) {
             spaces_before(view, limit, report);
         }
         Ok(())

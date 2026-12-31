@@ -261,22 +261,17 @@ impl Decoder<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::Scanner;
+    use crate::scanner::scan;
     use crate::token::Kind;
 
     fn scalar(yaml: &str, compat: bool) -> String {
         let bytes = [yaml.as_bytes(), b"\0"].concat();
-        let mut scanner = Scanner::new(Source::new(&bytes, compat));
-        let mut index = 0;
-        loop {
-            let token = scanner.token(index).unwrap().unwrap();
-            if token.kind == Kind::Scalar {
-                let value = value(&token, &scanner.src);
-                assert_eq!(value.is_empty(), token.empty, "{yaml:?}");
-                return String::from_utf8(value.into_owned()).unwrap();
-            }
-            index += 1;
-        }
+        let scan = scan(Source::new(&bytes, compat));
+        let token = scan.tokens.iter().find(|t| t.kind == Kind::Scalar);
+        let token = token.unwrap();
+        let value = value(token, &scan.src);
+        assert_eq!(value.is_empty(), token.empty, "{yaml:?}");
+        String::from_utf8(value.into_owned()).unwrap()
     }
 
     #[track_caller]
