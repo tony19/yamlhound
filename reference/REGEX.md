@@ -70,6 +70,8 @@ A character is one Unicode code point.
 | `(a{10}b{11}){50}` | 50 × (10 + 11) = 1050 | error |
 | `(a{501}){2}` | 2 × 501 = 1002 | error |
 
+The Blood version has lower limits, because of its regex engine. It refuses some patterns that are very long, deeply nested or repeated often: see [BLOOD_NOTES.md](../BLOOD_NOTES.md#what-is-still-refused).
+
 ## Character classes
 
 These follow Unicode 17.0, the version in Python 3.15. All were checked against `re` for every code point.

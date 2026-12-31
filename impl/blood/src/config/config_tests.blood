@@ -36,6 +36,25 @@ test "rules can share options" {
     }
 }
 
+test "a key that is merged twice" {
+    provide { std.os.Libc } {
+        // The first mapping wins, but both have the same key node, so it gets the last value.
+        assert load("rules: {<<: [{&k colons: enable}, {*k : disable}]}")?.rules.is_empty()
+        assert load("rules: {<<: [{&k colons: disable}, {*k : enable}]}")?.rules.len() == 1
+    }
+}
+
+test "dates and times" {
+    provide { std.os.Libc } {
+        for good in ["2000-02-29", "2004-02-29", "2020-01-01 00:00:00 +23:59"] {
+            std.test.assert_eq_str(good, load_message("x: ${good}\nrules: {}"), "")
+        }
+        for bad in ["1900-02-29", "2001-02-29", "2020-01-01 00:00:00 +24:00"] {
+            check_error("x: ${bad}\nrules: {}", "a value is not valid")
+        }
+    }
+}
+
 test "config errors" {
     provide { std.os.Libc } {
         for (text, error) in [

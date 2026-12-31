@@ -45,8 +45,14 @@ It follows [the design](design.md), in `impl/blood/src`. What is different from 
 - **`-j`.** Whichever thread finishes the next file in order also prints it, and those that waited for it. There is no
   separate thread for printing. `std.tasks` runs at most 64 jobs at once.
 - **Home folder.** It comes only from `HOME`. Rust and Python also look in the user database if `HOME` isn't set, which
-  Blood's library can't do. Without `HOME`, `~/.config/yamllint/config` isn't found.
-- **Nested groups.** A regular expression with more than 31 groups inside each other is refused. The limit in
-  REGEX.md is 50.
+  Blood's library can't do. Without `HOME`:
+  - There is no user config, unless `XDG_CONFIG_HOME` or `YAMLLINT_CONFIG_FILE` gives a path without `~`.
+  - A `~` or `~/…` in `YAMLLINT_CONFIG_FILE` leads nowhere, so the default config is used. It never means a folder with
+    the name `~`.
+  - The search for a project config goes up to `/` instead of stopping at the home folder.
+- **Limits of regular expressions.** Patterns are refused if they have more than 31 needed groups inside each other, more
+  than 2,097,152 parts after writing out all repeats, more than 16,384 different characters and sets, or are longer than
+  about 262,144 characters (1,048,576 if few are different). Nested `+` counts double at each level, so
+  `(x(x(…)+)+)+` is refused from 20 levels. [BLOOD_NOTES.md](../../BLOOD_NOTES.md#what-is-still-refused) has the details.
 
 No `std.Unsafe` is used.

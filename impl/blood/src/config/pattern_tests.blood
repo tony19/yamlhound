@@ -1,7 +1,7 @@
 namespace yamlhound
 
 priv fn finds(pattern: str, value: [u8]) -> bool fails { Unsupported } {
-    Pattern.new(std.bytes.of_str(pattern))?.is_match(value)
+    Pattern.new(std.bytes.of_str(pattern), hash_key())?.is_match(value)
 }
 
 /// Checks a pattern against texts that it must match, and texts that it must not.
@@ -43,6 +43,34 @@ test "repetition and braces" {
     check_pattern("a{x}|{}|b{", ["a{x}", "{}", "b{"], ["a", "b"])?
 }
 
+test "repeats inside each other" {
+    check_pattern("^(a{2,})?$", ["", "aa", "aaa"], ["a"])?
+    check_pattern("^(a{2,}){,3}$", ["", "aa", "aaa"], ["a"])?
+    check_pattern("^((a+){2})+$", ["aa", "aaa"], ["", "a"])?
+    check_pattern("^(a{2,}){2,3}$", ["aaaa", "aaaaa"], ["aa", "aaa"])?
+    check_pattern("^(a{1,2}){3,}$", ["aaa", "aaaa"], ["", "aa"])?
+    check_pattern("^(a{2}){1,}$", ["aa", "aaaa"], ["", "a", "aaa"])?
+    check_pattern("^(a{2,3})*$", ["", "aa", "aaaaa"], ["a"])?
+    check_pattern("^(a?){3,}$", ["", "a", "aaaa"], ["b"])?
+    check_pattern("^((a|)b?)+c$", ["c", "abbac"], ["", "ab"])?
+    check_pattern("^((a+){0})+$", [""], ["a"])?
+    check_pattern("^(a|(b|c)|(d))$", ["a", "b", "c", "d"], ["", "ab"])?
+    check_pattern("^((^a)+)*$", ["", "a"], ["aa"])?
+    check_pattern("^((a\\b)+)+$", ["a"], ["", "aa"])?
+    let pluses = "${std.text.repeat("(", 49)}a${std.text.repeat(")+", 49)}"
+    let a = std.text.repeat("a", 999)
+    check_pattern("^(${pluses}){1000}$", ["${a}a", "${a}aa"], [a])?
+}
+
+test "long patterns" {
+    let different: str = ""
+    for i in 0..16_384u32 { different.push(std.text.from_scalar(0x4e00 + i)) }
+    assert finds(different, different)? && !finds(different, "a")?
+    assert (try finds("${different}a", "a")).is_err()
+    let long = std.text.repeat("ab", 300_000)
+    assert !finds(long, "abab")? && !finds("${long}[^a]", "abab")?
+}
+
 test "surrogates in patterns" {
     for code in [0xd7ffu32, 0xd800, 0xd83f, 0xd840, 0xdfff, 0xe000] {
         let value: Vec<u8> = []
@@ -64,7 +92,7 @@ test "unsupported patterns" {
         "(a{10}b{11}){50}", "(a{501}){2}", "a{99999}", "(a|*)", deep,
     ]
     for pattern in refused {
-        let result = try Pattern.new(std.bytes.of_str(pattern))
+        let result = try Pattern.new(std.bytes.of_str(pattern), hash_key())
         std.test.assert_msg(result.is_err(), "${pattern} is refused")
     }
 }

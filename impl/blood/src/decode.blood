@@ -161,6 +161,8 @@ test "text that can't be decoded" {
     assert decoded(b"a\xe2\x80") == "a!UTF-8" && decoded(b"a\xed\xa0\x80") == "a!UTF-8"
     assert decoded(b"a\x00\x00\xdcb\x00") == "a!UTF-16" && decoded(b"a\x00\x00\xd8") == "a!UTF-16"
     assert decoded(b"a\x00b") == "a!UTF-16"
+    // The second half of a pair, twice.
+    assert decoded(b"a\x00\x00\xdc\x00\xdc") == "a!UTF-16"
     assert decoded(b"a\x00\x00\x00\x00\x00\x11\x00") == "a!UTF-32"
     assert decoded(b"a\x00\x00\x00b") == "a!UTF-32"
 }

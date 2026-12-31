@@ -88,6 +88,16 @@ test "falls back to compat" {
     }
 }
 
+test "key-ordering with NUL" {
+    provide { std.os.Libc } {
+        // Keys can't be compared if either has it.
+        let config = "rules: {key-ordering: enable}"
+        assert problems(config, b"\"\\0\": 1\n\"\": 1\na: 1\n") == ""
+        assert problems(config, b"b: 1\n\"\\0\": 1\nc: 1\n") == ""
+        assert problems(config, b"b: 1\na: 1\n") == "2:1 wrong ordering of key \"a\" in mapping"
+    }
+}
+
 test "text that can't be linted" {
     provide { std.os.Libc } {
         let forbidden = "special characters are not allowed (syntax)"
@@ -103,44 +113,67 @@ test "text that can't be linted" {
 
 priv fn repeat(text: str, count: u64) -> str { std.text.repeat(text, count) }
 
-/// A limit that a slow computer keeps, but quadratic time doesn't.
-priv fn check_time(config: str, text: str) needs { std.os.Libc, std.sys.Clock } {
-    let start = std.sys.Clock.now()
-    let _ = problems(config, text)
-    assert std.sys.Clock.now() - start < 20_000_000_000
+/// `line` for every number below `count`, where `#` is the number.
+priv fn numbered(line: str, count: u64) -> str {
+    let text: str = ""
+    for i in 0..count { text.push(line.replace("#", "${i}")) }
+    text
+}
+
+priv fn nested(n: u64) -> str { "${repeat("{", n)}a${repeat("}: b", n - 1)}}" }
+
+/// The shortest of some runs, because other programs can only make a run longer.
+priv fn best_time(config: str, text: str, runs: u64) -> u64 needs { std.os.Libc, std.sys.Clock } {
+    let best = std.u64.MAX
+    for _ in 0..runs {
+        let start = std.sys.Clock.now()
+        let _ = problems(config, text)
+        best = std.num.min(best, std.sys.Clock.now() - start)
+    }
+    best
+}
+
+priv const SMALL: u64 = 500
+priv const TIMES: u64 = 32
+
+/// Text that is `TIMES` as long may take about that much longer. Quadratic time takes `TIMES` as long
+/// again. The limit is between them, and one run below it is enough.
+priv fn check_linear(name: str, config: str, text: fn(u64) -> str)
+    needs { std.os.Libc, std.sys.Clock, std.test.Asserts } {
+    let limit = best_time(config, text(SMALL), 5) * TIMES * 6
+    let long = text(SMALL * TIMES)
+    let best = std.u64.MAX
+    for _ in 0..5 {
+        best = std.num.min(best, best_time(config, long, 1))
+        if best < limit { return }
+    }
+    std.test.assert_msg(false, "${name}: ${best} ns, and the limit is ${limit} ns")
 }
 
 test "repetitive input" {
     provide { std.os.Libc, std.sys.Clock.Live } {
-        let n: u64 = 50_000
-        let anchors: str = ""
-        let tags: str = ""
-        for i in 0..n {
-            anchors.push("- &a${i} x\n")
-            tags.push("%TAG !a${i}! t:x\n")
-        }
-        let nested = "${repeat("{", n)}a${repeat("}: b", n - 1)}}"
         let quoted = "extends: default\nrules: {quoted-strings: {required: only-when-needed}"
         let anchor_rule = "anchors: {forbid-unused-anchors: true}, key-ordering: enable"
         let line_rule = "line-length: {allow-non-breakable-inline-mappings: true}"
         let config = "${quoted}, ${anchor_rule}, ${line_rule}}"
-        for text in [
-            nested.clone(),
-            "- '${nested}'",
-            "- a: ${nested} c",
-            repeat("{", n),
-            repeat("[", n),
-            repeat("a: 1 # c\r", n),
-            repeat("a: 1 # yamllint disable-line\r", n),
-            "[${repeat("a, ", n)}a]\n${repeat("# c\n", n)}",
-            "${anchors}${repeat("---\na\n", n)}",
-            "${tags}${repeat("---\n", n)}",
-            "a\n${repeat("\u{feff}\n", n)}b",
-            "${repeat("\n", n)}\r\n${repeat("\n", n)}",
-            repeat("]\u{feff}", n),
-        ] {
-            check_time(config, text)
-            check_time("${config}\ncompat: true", text)
+        let texts: Vec<fn(u64) -> str> = [
+            { n => nested(n) },
+            { n => "- '${nested(n)}'" },
+            { n => "- a: ${nested(n)} c" },
+            { n => repeat("{", n) },
+            { n => repeat("[", n) },
+            { n => repeat("a: 1 # c\r", n) },
+            { n => repeat("a: 1 # yamllint disable-line\r", n) },
+            { n => "[${repeat("a, ", n)}a]\n${repeat("# c\n", n)}" },
+            { n => "${numbered("- &a# x\n", n)}${repeat("---\na\n", n)}" },
+            { n => "${numbered("%TAG !a#! t:x\n", n)}${repeat("---\n", n)}" },
+            { n => "a\n${repeat("\u{feff}\n", n)}b" },
+            { n => "${repeat("\n", n)}\r\n${repeat("\n", n)}" },
+            { n => repeat("]\u{feff}", n) },
+        ]
+        for i in 0..texts.len() {
+            check_linear("text ${i}", config, texts[i])
+            check_linear("text ${i}, compat", "${config}\ncompat: true", texts[i])
         }
     }
 }

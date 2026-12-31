@@ -13,6 +13,8 @@ namespace yamlhound
 priv const MAX_SIZE: u64 = 1000
 priv const MAX_DEPTH: u32 = 50
 priv const MAX_CHAR: u32 = 0x10_ffff
+/// The engine's limit. Checking it early keeps the work for a refused pattern linear.
+priv const MAX_SETS: u64 = 16_384
 
 priv enum Node {
     /// Sequences of which one must match.
@@ -43,14 +45,15 @@ pub struct Pattern {
     priv spans: Vec<Span>
 }
 
-pub fn Pattern.new(text: [u8]) -> Pattern fails { Unsupported } {
-    let p = PatternParser { text: code_points(text) }
+pub fn Pattern.new(text: [u8], hash_key: std.crypto.SipKey) -> Pattern fails { Unsupported } {
+    let places = std.SecureMap.with_key<Vec<u8>, u64>(hash_key)
+    let p = PatternParser { text: code_points(text), places }
     let tree = p.any_of(0)?
     if p.at < p.text.len() || node_size(tree) > MAX_SIZE { fail Unsupported {} }
 
     let alphabet = Alphabet.new(p.sets, p.has_boundary)?
     let out: Vec<u8> = []
-    write_node(mut out, tree, alphabet.sets, false)
+    write_node(mut out, simplified(tree), alphabet.sets, false)
     let options = regex.CompileOptions { budget: .Runtime }
     let matcher = regex.Matcher.compile(out.into_str_lossy(), options) catch {
         _ => fail Unsupported {}
@@ -79,8 +82,10 @@ pub fn Pattern.is_match(p: Pattern, value: [u8]) -> bool {
 struct PatternParser {
     text: Vec<u32>
     at: u64 = 0
-    /// The sets of characters in the pattern.
+    /// The different sets of characters in the pattern.
     sets: Vec<Vec<CharRange>> = []
+    /// Where each set is in `sets`, by how it is written in the pattern.
+    places: std.SecureMap<Vec<u8>, u64>
     has_boundary: bool = false
 }
 
@@ -106,9 +111,17 @@ priv fn PatternParser.take(mut p: PatternParser) -> u32 fails { Unsupported } {
     p.text[p.at - 1]
 }
 
-priv fn PatternParser.add_set(mut p: PatternParser, move ranges: Vec<CharRange>) -> Node {
+/// `start` is where the set starts in the pattern. It ends here.
+priv fn PatternParser.add_set(mut p: PatternParser, start: u64, move ranges: Vec<CharRange>)
+    -> Node fails { Unsupported } {
+    let written: Vec<u8> = []
+    for c in p.text[start..p.at] { push_char(mut written, c) }
+    if p.places.index_of_slice_opt(written) is .Some(i) { return .Set(p.places.values_view()[i]) }
+    let number = p.sets.len()
+    if number == MAX_SETS { fail Unsupported {} }
+    p.places.insert(written, number)
     p.sets.push(ranges)
-    .Set(p.sets.len() - 1)
+    .Set(number)
 }
 
 priv fn PatternParser.any_of(mut p: PatternParser, depth: u32) -> Node fails { Unsupported } {
@@ -171,6 +184,7 @@ priv fn PatternParser.digits(mut p: PatternParser) -> (u64, u32) {
 }
 
 priv fn PatternParser.item(mut p: PatternParser, depth: u32) -> Node fails { Unsupported } {
+    let start = p.at
     let c = p.take()?
     match c {
         '(' => {
@@ -181,7 +195,7 @@ priv fn PatternParser.item(mut p: PatternParser, depth: u32) -> Node fails { Uns
         }
         '[' => {
             let ranges = p.set()?
-            p.add_set(ranges)
+            p.add_set(start, ranges)?
         }
         '\\' => {
             if p.take_if('b') {
@@ -193,12 +207,12 @@ priv fn PatternParser.item(mut p: PatternParser, depth: u32) -> Node fails { Uns
                 .Char(code) => one_char(code)
                 .Class(class) => class
             }
-            p.add_set(ranges)
+            p.add_set(start, ranges)?
         }
-        '.' => p.add_set(complement(one_char('\n')))
+        '.' => p.add_set(start, complement(one_char('\n')))?
         '^' => .Start
         '$' => .End
-        _ => p.add_set(one_char(c))
+        _ => p.add_set(start, one_char(c))?
     }
 }
 
@@ -265,7 +279,9 @@ priv fn PatternParser.set(mut p: PatternParser) -> Vec<CharRange> fails { Unsupp
         }
     }
     p.at += 1
-    if negated { complement(ranges) } else { ranges }
+    let others = complement(ranges)
+    // Without overlaps.
+    if negated { others } else { complement(others) }
 }
 
 priv fn PatternParser.member(mut p: PatternParser) -> Member fails { Unsupported } {
@@ -294,6 +310,73 @@ priv fn node_size(node: Node) -> u64 {
     }
 }
 
+/// The same with fewer groups and repeats inside each other, because the engine allows fewer of both
+/// than we do. This looks at a node as the set of places in a text that it can lead to from each
+/// place, so it also holds for `^` and `\b`, and for matches of nothing.
+priv fn simplified(node: Node) -> Node {
+    match node {
+        .AnyOf(branches) => {
+            let new_branches: Vec<Vec<Node>> = []
+            for branch in branches {
+                let items: Vec<Node> = []
+                for item in branch {
+                    match simplified(item) {
+                        .AnyOf(inner) if inner.len() == 1 => {
+                            for part in inner[0] { items.push(part.clone()) }
+                        }
+                        other => items.push(other)
+                    }
+                }
+                // `a|(b|c)` is `a|b|c`.
+                if items.len() == 1 && items[0] is .AnyOf(inner) {
+                    for part in inner { new_branches.push(part.clone()) }
+                } else {
+                    new_branches.push(items)
+                }
+            }
+            if new_branches.len() == 1 && new_branches[0].len() == 1 {
+                return new_branches[0][0].clone()
+            }
+            .AnyOf(new_branches)
+        }
+        .Repeat(item, least, most) => simple_repeat(simplified(item.view()), least, most)
+        .Set(number) => .Set(number)
+        .Start => .Start
+        .End => .End
+        .Boundary => .Boundary
+    }
+}
+
+/// `item{least,most}`, for an item that is simplified.
+priv fn simple_repeat(item: Node, least: u32, most: Option<u32>) -> Node {
+    if least == 1 && most == .Some(1) { return item.clone() }
+    if item is .Repeat(inner, inner_least, inner_most) && most != .Some(0) {
+        if inner_most.is_none() {
+            // `(X{2,}){3,5}` is `X{6,}`, and `(X+)*` is `X*`.
+            if least > 0 || inner_least < 2 {
+                return simple_repeat(inner.view(), inner_least * least, .None)
+            }
+            return .Repeat(Box.new(item.clone()), 0, .Some(1))
+        }
+        if most.is_none() && inner_least < 2 && inner_most != .Some(0) {
+            // `(X?){3,}` is `X*`, and `(X{1,2}){3,}` is `X{3,}`.
+            return simple_repeat(inner.view(), inner_least * least, .None)
+        }
+    }
+    // The engine counts the item of `X+` twice, but that of `X*` once.
+    let new_least = if most.is_none() && matches_nothing(item) { 0u32 } else { least }
+    .Repeat(Box.new(item.clone()), new_least, most)
+}
+
+/// Whether the node can always match without taking a character.
+priv fn matches_nothing(node: Node) -> bool {
+    match node {
+        .AnyOf(branches) => branches.any({ branch => branch.all({ item => matches_nothing(item) }) })
+        .Repeat(item, least, _) => least == 0 || matches_nothing(item.view())
+        _ => false
+    }
+}
+
 priv fn char_class(table: [(u32, u32)]) -> Vec<CharRange> {
     let ranges = Vec.with_capacity<CharRange>(table.len())
     for (first, last) in table { ranges.push(CharRange { first, last }) }
@@ -316,8 +399,18 @@ priv fn complement(ranges: [CharRange]) -> Vec<CharRange> {
 /// Which symbols a pattern uses.
 struct Alphabet {
     spans: Vec<Span>
-    /// The symbols in each set of the pattern.
-    sets: Vec<Vec<u32>>
+    /// Each set of the pattern, written in symbols.
+    sets: Vec<Vec<u8>>
+}
+
+/// Characters that no set so far tells apart.
+@derive(Copy)
+priv struct Group {
+    size: u64
+    /// How many of them are in the current set.
+    in_set: u64 = 0
+    /// The group that those went to, if not all of them are.
+    split_off: u64 = 0
 }
 
 priv fn Alphabet.new(sets: [Vec<CharRange>], has_boundary: bool) -> Alphabet
@@ -335,32 +428,44 @@ priv fn Alphabet.new(sets: [Vec<CharRange>], has_boundary: bool) -> Alphabet
     starts.dedup()
 
     // Split the groups by each set, until all characters in a group are in the same sets.
-    let groups = Vec.filled(starts.len(), 0u32)
-    let count: u32 = 1
+    let group_of = Vec.filled(starts.len(), 0u64)
+    let groups: Vec<Group> = [Group { size: starts.len() }]
     for ranges in sets_and_word {
-        let new_groups: Vec<Option<u32>> = Vec.filled(count.to_u64(), .None)
-        for i in members(starts, ranges) {
-            let old = groups[i].to_u64()
-            // Ranges can overlap.
-            if old >= new_groups.len() { continue }
-            groups[i] = new_groups[old] ?? count
-            if new_groups[old].is_none() {
-                new_groups[old] = .Some(count)
-                count += 1
+        let places = members(starts, ranges)
+        let touched: Vec<u64> = []
+        for i in places {
+            let old = group_of[i]
+            if groups[old].in_set == 0 { touched.push(old) }
+            groups[old].in_set += 1
+        }
+        for i in places {
+            let old = group_of[i]
+            let in_set = groups[old].in_set
+            if in_set == groups[old].size { continue }
+            if groups[old].split_off == 0 {
+                groups[old].split_off = groups.len()
+                groups.push(Group { size: in_set })
             }
+            group_of[i] = groups[old].split_off
+        }
+        for old in touched {
+            if groups[old].split_off > 0 { groups[old].size -= groups[old].in_set }
+            groups[old].in_set = 0
+            groups[old].split_off = 0
         }
     }
 
-    let is_word = Vec.filled(starts.len(), false)
+    // Without `\b` it makes no difference, and word characters have more short symbols.
+    let is_word = Vec.filled(starts.len(), !has_boundary)
     if has_boundary {
         for i in members(starts, sets_and_word[sets.len()]) { is_word[i] = true }
     }
-    let symbols: Vec<Option<u32>> = Vec.filled(count.to_u64(), .None)
+    let symbols: Vec<Option<u32>> = Vec.filled(groups.len(), .None)
     // How many symbols are for other characters, and for word characters.
     let used: Vec<u32> = [0, 0]
     let spans: Vec<Span> = []
     for i in 0..starts.len() {
-        let group = groups[i].to_u64()
+        let group = group_of[i]
         if symbols[group].is_none() {
             let kind: u64 = if is_word[i] { 1 } else { 0 }
             symbols[group] = .Some(symbol(used[kind], is_word[i])?)
@@ -368,14 +473,16 @@ priv fn Alphabet.new(sets: [Vec<CharRange>], has_boundary: bool) -> Alphabet
         }
         spans.push(Span { start: starts[i], symbol: symbols[group] ?? 0 })
     }
-    let written: Vec<Vec<u32>> = []
+    let written: Vec<Vec<u8>> = []
     for ranges in sets {
         let symbols_in_set: Vec<u32> = []
         for i in members(starts, ranges) { symbols_in_set.push(spans[i].symbol) }
         if ranges.any({ r => r.first <= '\n' && '\n' <= r.last }) { symbols_in_set.push('\n') }
         symbols_in_set.sort()
         symbols_in_set.dedup()
-        written.push(symbols_in_set)
+        let text: Vec<u8> = []
+        write_set(mut text, symbols_in_set)
+        written.push(text)
     }
     Alphabet { spans, sets: written }
 }
@@ -393,7 +500,8 @@ priv fn members(starts: [u32], ranges: [CharRange]) -> Vec<u64> {
     out
 }
 
-/// Symbol number `n` of the word characters, or of the others.
+/// Symbol number `n` of the word characters, or of the others. None of them has a meaning in a
+/// pattern, and the short ones come first because the engine limits the length of patterns.
 priv fn symbol(n: u32, is_word: bool) -> u32 fails { Unsupported } {
     let ranges: [CharRange] = if is_word {
         [
@@ -402,7 +510,7 @@ priv fn symbol(n: u32, is_word: bool) -> u32 fails { Unsupported } {
         ]
     } else {
         [
-            CharRange { first: '!', last: '/' }, CharRange { first: ':', last: '@' },
+            CharRange { first: '!', last: '"' }, CharRange { first: ';', last: '<' },
             CharRange { first: 0xe000, last: 0xf8ff }, CharRange { first: 0xf_0000, last: 0xf_fffd },
         ]
     }
@@ -416,7 +524,7 @@ priv fn symbol(n: u32, is_word: bool) -> u32 fails { Unsupported } {
 }
 
 /// `is_single` is for an item that a quantifier follows.
-priv fn write_node(mut out: Vec<u8>, node: Node, sets: [Vec<u32>], is_single: bool) {
+priv fn write_node(mut out: Vec<u8>, node: Node, sets: [Vec<u8>], is_single: bool) {
     match node {
         .AnyOf(branches) => {
             // The engine takes fewer groups inside each other than we do.
@@ -434,7 +542,7 @@ priv fn write_node(mut out: Vec<u8>, node: Node, sets: [Vec<u32>], is_single: bo
             if most is .Some(n) { out.push_u64(n.to_u64()) }
             out.push('}')
         }
-        .Set(number) => write_set(mut out, sets[number])
+        .Set(number) => out.push_bytes(sets[number])
         .Start => out.push_str(r"\A")
         .End => out.push_str("(?m:$)")
         .Boundary => out.push_str(r"\b")
@@ -447,11 +555,25 @@ priv fn write_set(mut out: Vec<u8>, symbols: [u32]) {
         out.push_str(r"[^\s\S]")
         return
     }
+    if symbols.len() == 1 {
+        write_symbol(mut out, symbols[0])
+        return
+    }
     out.push('[')
-    for symbol in symbols {
-        out.push_str(r"\x{")
-        out.push_hex(symbol.to_u64(), 1, .Lower)
-        out.push('}')
+    let i: u64 = 0
+    while i < symbols.len() {
+        let first = symbols[i]
+        i += 1
+        while i < symbols.len() && symbols[i] == symbols[i - 1] + 1 { i += 1 }
+        write_symbol(mut out, first)
+        if symbols[i - 1] > first {
+            out.push('-')
+            write_symbol(mut out, symbols[i - 1])
+        }
     }
     out.push(']')
+}
+
+priv fn write_symbol(mut out: Vec<u8>, symbol: u32) {
+    if symbol == '\n' { out.push_str(r"\n") } else { push_char(mut out, symbol) }
 }

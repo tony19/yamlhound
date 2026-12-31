@@ -91,19 +91,19 @@ priv fn find_config(args: Args) -> Origin needs { std.os.Libc, std.sys.Env, std.
     }
     if args.config_file is .Some(path) { return .File(argument_path(path)) }
     if find_project_config() is .Some(path) { return .File(path) }
-    let path = user_config()?
-    if is_file(path) { return .File(path) }
+    if user_config()? is .Some(path) && is_file(path) { return .File(path) }
     .Text(b"extends: default".to_vec())
 }
 
 /// An argument can always be a path.
 priv fn argument_path(text: [u8]) -> Vec<u8> { to_os(text) ?? [] }
 
-/// Looks in the current folder and the ones around it, up to the home folder.
+/// Looks in the current folder and the ones around it, up to the home folder if `HOME` is set.
 priv fn find_project_config() -> Option<Vec<u8>>
     needs { std.os.Libc, std.sys.Env, std.sys.FsSys } {
     let current = current_folder()
-    let home = normalize(join_path(current, expand_home(b"~")))
+    let home: Option<Vec<u8>> = .None
+    if expand_home(b"~") is .Some(path) { home = .Some(normalize(join_path(current, path))) }
     let folder = normalize(current)
     let path = b"./".to_vec()
     while true {
@@ -112,7 +112,7 @@ priv fn find_project_config() -> Option<Vec<u8>>
             file.push_str(name)
             if is_file(file) { return .Some(file) }
         }
-        if folder.is_empty() || std.bytes.eq(folder, home) { break }
+        if folder.is_empty() || home is .Some(path) && std.bytes.eq(folder, path) { break }
         while folder.try_pop() is .Some(b) && b != '/' {}
         path.push_str("../")
     }
@@ -144,7 +144,8 @@ fn normalize(path: [u8]) -> Vec<u8> {
     result
 }
 
-priv fn user_config() -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { FatalError } {
+/// Where the user's config would be, if that is known.
+priv fn user_config() -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { FatalError } {
     if std.os.env_bytes("YAMLLINT_CONFIG_FILE") is .Some(path) {
         let bytes = path.view_of()
         let start = bytes[..std.bytes.find_byte(bytes, 0, bytes.len(), '/')]
@@ -156,20 +157,21 @@ priv fn user_config() -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { Fata
         return expand_home(bytes)
     }
     if std.os.env_bytes("XDG_CONFIG_HOME") is .Some(folder) {
-        return join_path(folder.view_of(), b"yamllint/config")
+        return .Some(join_path(folder.view_of(), b"yamllint/config"))
     }
     expand_home(b"~/.config/yamllint/config")
 }
 
-/// Replaces a `~` at the start.
-priv fn expand_home(path: [u8]) -> Vec<u8> needs { std.sys.Env } {
-    if !std.bytes.starts_with(path, b"~") { return path.to_vec() }
-    let .Some(home) = std.os.env_bytes("HOME") else { return path.to_vec() }
+/// Replaces a `~` at the start. Without `HOME`, a path with one leads nowhere. It must not become a
+/// folder with the name `~`, because that would take a config from wherever we run.
+priv fn expand_home(path: [u8]) -> Option<Vec<u8>> needs { std.sys.Env } {
+    if !std.bytes.starts_with(path, b"~") { return .Some(path.to_vec()) }
+    let .Some(home) = std.os.env_bytes("HOME") else { return .None }
     let result = home.view_of().to_vec()
     while std.bytes.ends_with(result, b"/") { let _ = result.try_pop() }
     result.push_bytes(path[1..])
     if result.is_empty() { result.push('/') }
-    result
+    .Some(result)
 }
 
 // Files
@@ -315,5 +317,16 @@ priv fn lint_all(args: Args, move config: Config, encoding: Option<Encoding>) ->
         .Error => 1
         .Warning => if args.strict { 2 } else { 0 }
         .Clean => 0
+    }
+}
+
+test "a home folder that isn't known" {
+    provide { std.sys.Env.Test } {
+        assert expand_home(b"~").is_none() && expand_home(b"~/x").is_none()
+        assert expand_home(b"x/~") is .Some(path) && std.bytes.eq(path, b"x/~")
+        std.sys.Env.Test.set("HOME", "/h/")
+        assert expand_home(b"~/x") is .Some(path) && std.bytes.eq(path, b"/h/x")
+        std.sys.Env.Test.set("HOME", "/")
+        assert expand_home(b"~") is .Some(path) && std.bytes.eq(path, b"/")
     }
 }

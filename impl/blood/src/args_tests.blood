@@ -54,6 +54,8 @@ test "refused arguments" {
         ("a|-c", "argument -c/--config-file: expected one argument"),
         ("-c|-s|a", "argument -c/--config-file: expected one argument"),
         ("-s=x|a", "argument -s/--strict: ignored explicit argument 'x'"),
+        ("-s-|a", "argument -s/--strict: ignored explicit argument '-'"),
+        ("-s-x|a", "argument -s/--strict: ignored explicit argument '-x'"),
         ("--strict=|a", "argument -s/--strict: ignored explicit argument ''"),
         ("-fx|a", "argument -f/--format: invalid choice: 'x' ${formats}"),
         ("-j0|a", "argument -j: expected a whole number above 0"),

@@ -273,7 +273,7 @@ priv fn Loader.compile_patterns(mut l: Loader, rules: u64, rule: RuleId, option:
     let id = l.values.get(conf, option) ?? return
     for text in l.values.strings(id) ?? [] {
         if l.patterns.find(text).is_some() { continue }
-        let pattern = Pattern.new(text) catch {
+        let pattern = Pattern.new(text, l.values.hash_key) catch {
             _ => {
                 let what = "option \"${option}\" of \"${rule.name()}\""
                 fail invalid_with("${what}: unsupported regular expression ", text)

@@ -138,3 +138,20 @@ priv fn list_folder(folder: [u8], mut files: Vec<Vec<u8>>, mut subfolders: Vec<V
         }
     }
 }
+
+test "links in folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let root = std.test.tmp_root()?
+        std.os.mkdir("${root}/a", 0o755)?
+        std.sys.Fs.write("${root}/a/x.yaml", [])?
+        std.os.mkdir("${root}/b", 0o755)?
+        std.os.symlink("../a", "${root}/b/folder.yaml")?
+        std.os.symlink("../a/x.yaml", "${root}/b/file.yaml")?
+        std.os.symlink("nothing", "${root}/b/broken.yaml")?
+        let found: Vec<str> = []
+        walk(std.bytes.of_str(root)) { path => found.push(path.to_str() ?? "?") }
+        found.sort()
+        let expected = "${root}/a/x.yaml ${root}/b/broken.yaml ${root}/b/file.yaml"
+        assert std.text.join(found, " ") == expected
+    }
+}
