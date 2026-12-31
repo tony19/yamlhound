@@ -64,15 +64,15 @@ What the reference does where the [behaviour spec](../docs/specs/behaviour.md) l
 
 **D20. Positions** count lines and columns as the active mode's scanner does: `\r`, `\n` and `\r\n` end a line, compat adds U+0085, U+2028 and U+2029, and a byte order mark has no width. So after `a<U+2028>b`, the next character is at 2:2 in compat and 1:4 in fixed mode.
 
-**D21. A rule that would crash** reports nothing for that token or line, including what it found there before the crash. Fuzzing the original with every rule found only these:
+**D21. A rule that would crash** reports nothing for that token or line, including what it found there before the crash. Its state is not rolled back: changes made before the crash stay, and those that would come after it don't happen. For the next token, the rule goes on from there. Fuzzing the original with every rule found only the crashes below, and none of them comes after a change that matters:
 
-| Rule | Input | What happens instead |
+| Rule | Input | Reported, and the state afterwards |
 |---|---|---|
-| `indentation` | A `]` or `}` that is first on its line, when the innermost open item isn't a flow collection, such as a line with only `]` | Nothing, and the token changes no state |
-| `key-ordering` | A `]` or `}` when no collection is open | Nothing, and the token changes no state |
-| `key-ordering` | Comparing two keys of which one contains U+0000. Keys are compared with the earlier ones in order, up to the first that sorts after it. | If it gets to such a pair: nothing, and the key isn't remembered |
-| `line-length` | A line over the limit that has only `#` after its leading spaces and ends the file without a line break, with `allow-non-breakable-words` or `allow-non-breakable-inline-mappings` on | Nothing |
-| `line-length`, `quoted-strings` | Text with `"\U00110000"` that they scan again | See D19 |
+| `indentation` | A `]` or `}` that is first on its line, when the innermost open item isn't a flow collection, such as a line with only `]` | Nothing. The token changes no state: nothing is closed, and it doesn't count as the first token of its line. So in `] c`, the `c` is still checked as the first one. |
+| `key-ordering` | A `]` or `}` when no collection is open | Nothing. The token changes no state. |
+| `key-ordering` | Comparing two keys of which one contains U+0000. Keys are compared with the earlier ones in order, up to the first that sorts after it. | If it gets to such a pair, nothing. The key isn't remembered, so later keys aren't compared with it. The earlier keys stay. |
+| `line-length` | A line over the limit that has only `#` after its leading spaces and ends the file without a line break, with `allow-non-breakable-words` or `allow-non-breakable-inline-mappings` on | Nothing. This rule has no state. |
+| `line-length`, `quoted-strings` | Text with `"\U00110000"` that they scan again | Not treated as a crash, see D19. The rule carries on as usual. |
 
 **D22. Lone surrogates in output.** U+DC80 to U+DCFF are printed as the single bytes 80 to FF, as Python does. Others crash the original, and are printed as `\ud800`.
 
@@ -80,16 +80,18 @@ What the reference does where the [behaviour spec](../docs/specs/behaviour.md) l
 
 **D24. Text on stderr.** Everything below is exact, and both modes print the same. Each message ends with a line break. Text is UTF-8, and a lone surrogate is written as `\ud800`. `REPR` means a string as Python's `repr` writes it: in `'`, or in `"` if it contains `'` but not `"`, with `\\`, `\n`, `\r`, `\t`, the quote, and unprintable characters (`\x07`, `\u2028`) escaped.
 
-*Exit code 255, nothing on stdout.* The first line has no prefix. The others start with `invalid config: `.
+*Exit code 255, nothing on stdout.* The first two lines have no prefix. The others start with `invalid config: `.
 
 | Message | When |
 |---|---|
 | `unsupported YAMLLINT_FILE_ENCODING "NAME"` | See D25 |
+| `~name in YAMLLINT_CONFIG_FILE is not supported` | See D33 |
 | `[Errno 2] No such file or directory: REPR` | Any file that can't be opened: the system's error number and text, and the path as given |
 | `file is not valid UTF-8` | Or UTF-16 or UTF-32 |
 | `unacceptable character #x0007` | A character that YAML forbids |
 | `syntax error at LINE:COLUMN: PROBLEM` | `PROBLEM` is PyYAML's text without context, as in a compat syntax error, or from its composer and constructor: `found undefined alias REPR`, `second occurrence` (a repeated anchor), `but found another document`, `found unhashable key`, `could not determine a constructor for the tag REPR`, and so on |
 | `a value is not valid` | A value that Python can't build, such as the date `2020-13-45`, `!!int x`, bad base64, or a path with U+0000 |
+| `merged too deeply` | See D32 |
 | `nested too deeply` | More than 491 collections inside each other, counting the outer mapping |
 | `too many extends` | More than 490 files in a chain, counting the first. A file that extends itself ends here too. |
 | `extends should be a string` | |
@@ -102,7 +104,9 @@ What the reference does where the [behaviour spec](../docs/specs/behaviour.md) l
 
 In `should be in ...` and `should only contain values in ...`, yamllint prints Python values: types as `<class 'bool'>`, `<class 'int'>` and `<class 'str'>`, strings as `REPR`, with `(...)` for a choice and `[...]` for a list. `option "max" of "line-length" should be int` has the bare name. Options that take a number also accept `true` and `false`, as 1 and 0.
 
-*Exit code 255, after the results of earlier files:* `[Errno 2] No such file or directory: REPR`, as above, for a file to lint.
+*Exit code 255, after the results of earlier files:* `[Errno 2] No such file or directory: REPR`, as above, for a file to lint. The program exits at once: later files, and errors in them, aren't printed, whatever `-j` is.
+
+*Exit code 255, when writing to stdout fails:* see D34.
 
 *Exit code 2, usage errors:* the usage lines, exactly as at the top of `--help`, then `yamlhound: error: ` and one of:
 - `one of the arguments FILE_OR_DIR - is required`
@@ -118,11 +122,11 @@ In `should be in ...` and `should only contain values in ...`, yamllint prints P
 
 *Always, if `YAMLLINT_FILE_ENCODING` is set and supported:* `YAMLLINT_FILE_ENCODING is meant for temporary workarounds`, once, before anything else on stderr.
 
-*Free:* anything about running out of memory, a closed pipe or an interrupt.
+*Free:* anything about running out of memory, a closed pipe or an interrupt, including the exit code.
 
-**D31. Order of config checks.** The first problem found is the only one reported. First `YAMLLINT_FILE_ENCODING`, then the file, then the locale name (D26). Within a file:
+**D31. Order of config checks.** The first problem found is the only one reported. First `YAMLLINT_FILE_ENCODING`, then `YAMLLINT_CONFIG_FILE` if it is used (D33), then the file, then the locale name (D26). Within a file:
 1. Open and decode it.
-2. Read the YAML. A forbidden character anywhere in the file comes first. Next is nesting that is too deep, unless a syntax error comes before it in the file. Then syntax errors and undefined or repeated anchors, whichever is first in the file, and last, values that can't be built.
+2. Read the YAML. A forbidden character anywhere in the file comes first. Next is nesting that is too deep, unless a syntax error comes before it in the file. Then syntax errors and undefined or repeated anchors, whichever is first in the file, and last, merge keys that are too deep (D32) and values that can't be built, in the order in which they are built. That is level by level: everything directly in the outermost collection, then what is directly in each collection inside it, in order, and so on.
 3. It must be a mapping, and then `rules` too.
 4. `extends`: it must be a string. Then the base file goes through this whole list, including step 9, before anything else here is checked. Its result is merged in, with its defaults already filled in.
 5. `ignore` and `ignore-from-file` together, or else the one that is there: its type, then reading the files, then the patterns.
@@ -132,6 +136,14 @@ In `should be in ...` and `should only contain values in ...`, yamllint prints P
 9. Only when all rules are fine: the regular expressions, in the order in REGEX.md.
 
 So a bad regular expression in a base file is an error even if the extending file disables that rule or replaces the option.
+
+**D32. Merge keys in configs have a limit.** The merge depth of a mapping is 0 if it has no `<<`. Otherwise it is 1 more than the largest merge depth of the mappings it merges, or 1 if it merges none (`<<: []`). A depth above 490 is an error: `invalid config: merged too deeply`.
+- The depth is about the file as written. It makes no difference that a merged mapping was already expanded.
+- If a mapping has `<<` twice, only the last one counts, as for PyYAML.
+- A mapping that merges itself, directly or through others, has no finite depth, so it is an error too. The original accepts it.
+- The depth of a mapping is checked when what is directly in it is about to be built, before anything is merged and before other errors in its merge keys. Work it out without recursion, once for each mapping.
+
+**D33. `YAMLLINT_CONFIG_FILE` can't name another user's folder.** If its value starts with `~` and anything but `/` or the end follows, the error is `~name in YAMLLINT_CONFIG_FILE is not supported`, with everything up to the first `/` as `~name`. This holds even if the name is one's own. `~` and `~/...` work. It is only an error when the variable is used: not with `-c` or `-d`, or if there is a config file for the project.
 
 **D25. `YAMLLINT_FILE_ENCODING`** accepts, in any case and with `-` or `_`: `utf-8`, `utf8`, `utf-8-sig`, `utf-16`, `utf16`, `utf-32`, `utf32`, and `utf-16` or `utf-32` followed by `le`, `be`, `-le` or `-be`. It applies to config files too, including the built-in ones, so with UTF-16 or UTF-32 `extends: default` fails, as in the original. Without a byte order mark, `utf-16` and `utf-32` are little-endian.
 
@@ -143,6 +155,19 @@ So a bad regular expression in a base file is an error even if the extending fil
 
 **D28. `-j`** needs a whole number above 0, in ASCII digits. Anything else is a usage error, exit code 2.
 
+**D34. Writing to stdout can fail,** for example because the disk is full. Unless the reason is a closed pipe, the system's error is printed like other file errors but without a path, such as `[Errno 28] No space left on device`, and the exit code is 255. Nothing more is written, and it is the only error: write the results of earlier files before reporting that a file can't be read, and if that fails, report only the failed write. This also applies to `--list-files`, `--help` and `--version`. If stdout isn't open at all, nothing is written and the exit code is as usual, as in the original.
+
 **D29. Shortened options.** `--n`, `--no` and `--no-` mean `--no-warnings`, and `--c`, `--co` and `--con` are still ambiguous. New: `--com` and longer mean `--compat`, `--no-c` and longer mean `--no-compat`.
 
 **D30. `--version`** prints `yamlhound 0.1.0`. `--help` and the usage lines say `yamlhound` too.
+
+## Where the ports may differ from this reference
+
+**D35. Don't copy these from Python.** Both ports do the same:
+
+| Input | Reference | Ports |
+|---|---|---|
+| `yamlhound -=x` | Python's argument parser crashes | A usage error |
+| `extends: Default`, on a disk that ignores case | Finds the built-in `default` | Only the exact names `default` and `relaxed` are built in. Anything else is a path. |
+| Integers in configs beyond 10^36, or below -10^36 | Exact | Cut to that value. No rule can tell the difference. |
+| Very large files | Limited by memory | A port may have a size limit, which it must document. A larger file is reported like one that can't be read: `[Errno 27] File too large: REPR`. |

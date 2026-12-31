@@ -745,6 +745,17 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(found[1], [
             'stdin:3:7: [error] trailing spaces (trailing-spaces)'])
 
+    def test_state_after_a_crash(self):
+        # ']' isn't the first token of its line for the rule, so 'd' is.
+        self.assertEqual(self.lints('  ] c\n  ] d\n', '{indentation: enable}')[1][1:], [
+            'stdin:2:5: [error] wrong indentation: expected 0 but found 4 '
+            '(indentation)'])
+        # A key that crashed isn't remembered, but those before it are.
+        self.assertEqual(self.lints('b: 1\n"c\\0": 2\na: 3\nb: 4\n',
+                                    '{key-ordering: enable}')[1], [
+            'stdin:3:1: [error] wrong ordering of key "a" in mapping '
+            '(key-ordering)'])
+
     def test_lone_surrogates_are_printed_as_escapes(self):
         data = b'"\\ud800": 1\n"\\ud800": 1\n'
         rules = '{key-duplicates: enable}'
@@ -831,6 +842,69 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.reference('-c', 'c490', '-'),
                          (255, '', 'invalid config: too many extends\n'))
 
+    def merges(self, depth):
+        lines = ['rules: {}', 'm0: &m0 {k: 1}']
+        lines += [f'm{i}: &m{i} {{<<: *m{i-1}}}' for i in range(1, depth + 1)]
+        return '\n'.join(lines) + '\n'
+
+    def test_merge_depth(self):
+        error = (255, '', 'invalid config: merged too deeply\n')
+        value = (255, '', 'invalid config: a value is not valid\n')
+        lazy = 'rules: {}\nm0: &m0 {}\nlist:\n' + ''.join(
+            f'- &m{i} {{<<: *m{i-1}}}\n' for i in range(1, 491))
+        for text, expected in (
+                (self.merges(490), (0, '', '')),
+                (self.merges(491), error),
+                (self.merges(20000), error),
+                # '<<: []' counts as 1.
+                (self.merges(489).replace('{k: 1}', '{<<: []}'), (0, '', '')),
+                (self.merges(490).replace('{k: 1}', '{<<: []}'), error),
+                # The top level is built before what it merges.
+                (lazy + '<<: *m489\n', (0, '', '')),
+                (lazy + '<<: *m490\n', error),
+                (lazy + '<<: [*m0, *m490, *m1]\n', error),
+                # Only the last << counts.
+                (lazy + '<<: *m490\n<<: *m0\n', (0, '', '')),
+                ('{rules: {}, a: {<<: []}}', (0, '', '')),
+                # A mapping that merges itself.
+                ('{rules: {}, a: &a {<<: *a}}', error),
+                ('{rules: {}, a: &a {<<: {<<: [*a]}}}', error),
+                ('{rules: {}, a: &a {b: {<<: *a}}}', (0, '', '')),
+                # Which error is first.
+                ('{rules: {}, a: 2020-13-45, b: &b {<<: *b}}', value),
+                ('{rules: {}, b: &b {<<: *b}, a: 2020-13-45}', value),
+                ('{rules: {}, a: {c: 2020-13-45}, b: &b {<<: *b}}', value),
+                ('{rules: {}, b: &b {<<: *b}, a: {c: 2020-13-45}}', error),
+                ('{rules: {}, b: &b {<<: [1, *b]}}', error)):
+            with self.subTest(text=text[-60:]):
+                self.write('config', text)
+                self.assertEqual(self.reference('-c', 'config', '-'), expected)
+
+    def test_config_of_another_user(self):
+        def result(value, *args, **env):
+            return self.reference(*args, '-', env={
+                'YAMLLINT_CONFIG_FILE': value, **env})
+        self.write('mine', 'rules: 1\n')
+        used = (255, '', 'invalid config: rules should be a mapping\n')
+        self.assertEqual(result('~/mine'), used)
+        self.assertEqual(result('mine'), used)
+        for value in ('~', '~/none', '/~root', 'a~b'):
+            self.assertEqual(result(value), (0, '', ''))
+        for value in ('~root', '~root/mine', '~nobody-at-all/a/b'):
+            message = value.partition('/')[0] + \
+                ' in YAMLLINT_CONFIG_FILE is not supported\n'
+            for args in ([], ['--compat'], ['--no-compat']):
+                with self.subTest(value=value, args=args):
+                    self.assertEqual(result(value, *args), (255, '', message))
+        # Not used.
+        self.assertEqual(result('~root/x', '-d', 'rules: {}'), (0, '', ''))
+        # The encoding is checked first.
+        self.assertEqual(
+            result('~root', YAMLLINT_FILE_ENCODING='x')[2],
+            'unsupported YAMLLINT_FILE_ENCODING "x"\n')
+        self.write('.yamllint', 'rules: {}\n')
+        self.assertEqual(result('~root/x'), (0, '', ''))
+
     def test_disable_comment_inside_an_unindented_block_scalar(self):
         rules = '{trailing-spaces: enable}'
         found = 'stdin:{}: [error] trailing spaces (trailing-spaces)'
@@ -897,6 +971,41 @@ class CommandLine(unittest.TestCase):
 
     # Section 7
 
+    def limited(self, *args, size=100):
+        """Runs it with stdout in a file that can't grow past size."""
+        import resource
+        path = os.path.join(self.folder, 'out')
+        with open(path, 'wb') as out:
+            result = subprocess.run(
+                [*REFERENCE, *args], cwd=self.folder, stdout=out,
+                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                env={'PATH': '/usr/bin:/bin', 'HOME': self.folder},
+                preexec_fn=lambda: resource.setrlimit(
+                    resource.RLIMIT_FSIZE, (size, size)))
+        return result.returncode, os.path.getsize(path), result.stderr.decode()
+
+    def test_failed_write(self):
+        self.write('small.yaml', 'a: 1 \n' * 5)
+        self.write('large.yaml', 'a: 1 \n' * 5000)
+        full = (255, 100, '[Errno 27] File too large\n')
+        rules = ['-d', 'rules: {trailing-spaces: enable}']
+        for args in (['small.yaml'], ['large.yaml'], ['-j', '4', 'large.yaml'],
+                     # Only the first error is printed.
+                     ['small.yaml', 'missing.yaml'],
+                     ['--list-files', *['small.yaml'] * 20]):
+            with self.subTest(args=args):
+                self.assertEqual(self.limited(*rules, *args), full)
+        self.assertEqual(self.limited('--help'), full)
+        self.assertEqual(self.limited('--version', size=5),
+                         (255, 5, '[Errno 27] File too large\n'))
+        # Closed from the start: ignored, as in the original.
+        for program in (ORIGINAL, REFERENCE):
+            result = subprocess.run(
+                ['/bin/sh', '-c', 'exec "$@" >&-', 'sh', *program, *rules,
+                 'small.yaml'], cwd=self.folder, capture_output=True)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (1, b'', b''))
+
     def test_unreadable_file(self):
         self.write('a.yaml', 'a: 1 \n')
         args = ('-f', 'parsable', '-d', 'rules: {trailing-spaces: enable}',
@@ -918,6 +1027,10 @@ class Regex(unittest.TestCase):
                 r'\A', r'\Aa', r'a|\A', r'(\A)*', r'\x41', r'\x4aA', r'\u0041',
                 r'\u00e9+', r'[\x41-\u005A]', r'[\x5d\x2d-\x2F]', r'\x2a',
                 r'\ud800', r'\x0a{2}',
+                'a{2,1000}', 'a{1000,}', '(a{20}){50}', '(ab{20}c){50}',
+                '(a{20}|b){50}', '(a*b+){1000}', 'a{500}b*c{500}', '(a{1000})?',
+                '(a{1000}){,}', '(a{1000}){0}', '(a{1000}){1}', 'a{1000}b{1}c{0,1}',
+                '(a{1000}){1,}?', 'a{500}|b{500}|', '(){1000}',
                 'a{1000}', 'é', '[à-ü]', ' ', '^%.*%$', ';$', '^', '$', '[$^.]']
     REJECTED = ['(?i)a', '(?=a)', '(?!a)', '(?<=a)', '(?P<n>a)', '(?>a)',
                 r'(a)\1', r'\0', r'\x4', r'\x4g', r'\u004', r'\u 041',
@@ -927,6 +1040,9 @@ class Regex(unittest.TestCase):
                 'a*??', '*', '+a', '?', '{2}', '(*)', 'a|*', '^*', '$+', r'\b?',
                 '(', ')', '(a', 'a)', '[', '[]', '[^]', '[a', '[z-a]', r'[\w-z]',
                 r'[a-\d]', '\\', 'a{3,2}', 'a{1001}', '(a{100}){11}', r'\é',
+                r'\w{600}\w{600}', 'a{600}|b{600}', 'a{1000}(b{2})?',
+                '(a{10}b{11}){50}', '(a{501}){2}', '(a{1000}|b{2})*', 'a{1000}b{,2}', 'a{1000,}b{2,}',
+                '(a{999}b{2}){0}', '((a{10}){10}){10}b{2}', '(){1000}(){2}',
                 '(' * 51 + ')' * 51, 'a{99999999999}', '(?', '(?:', '(?#c)']
 
     def test_accepted(self):

@@ -51,7 +51,24 @@ A character is one Unicode code point.
 - A `{` starts a quantifier only in exactly these forms, with ASCII digits. Otherwise it is an ordinary character, so `^{{` and `a{x}` work. `{}` is ordinary too.
 - One `?` can follow a quantifier. It changes nothing here.
 - Errors: a quantifier with nothing before it, after `^`, `\A`, `$` or `\b`, or after another quantifier (`a**`, `a*+`, `a{2}{3}`), and `m` greater than `n`.
-- Limit: 1,000. When quantifiers are nested, multiply the largest number of each (`*`, `+` and `?` count as 1).
+
+**Limit on repeats.** The size of a pattern can be at most 1,000. It is worked out from the syntax alone:
+- A character, set, class, `.`, `^`, `\A`, `$` or `\b` has size 0.
+- Parts next to each other are added, and so are the alternatives of `X|Y`, because all of them take space even though only one matches. An empty part or alternative has size 0.
+- A group has the size of its content.
+- For a quantified part, take the largest number in the quantifier. If that is 2 or more, the size is that number times the size of the part, or times 1 if the part has size 0. If it is 0 or 1, or if there is no number, the size is that of the part. So `*`, `+`, `?`, `{0}`, `{1}`, `{,1}`, `{1,}` and `{,}` never change the size. A `?` after a quantifier doesn't either.
+
+| Pattern | Size | |
+|---|---|---|
+| `a{1000}`, `a{2,1000}`, `a{1000,}` | 1000 | fine |
+| `(a{20}){50}`, `(ab{20}c){50}`, `(a{20}\|b){50}` | 50 × 20 = 1000 | fine |
+| `(a*b+){1000}` | 1000 × 1 = 1000 | fine |
+| `a{500}b*c{500}` | 500 + 500 = 1000 | fine |
+| `(a{1000})?`, `(a{1000}){,}`, `(a{1000}){0}` | 1000 | fine |
+| `\w{600}\w{600}`, `a{600}\|b{600}` | 600 + 600 = 1200 | error |
+| `a{1000}(b{2})?` | 1000 + 2 = 1002 | error |
+| `(a{10}b{11}){50}` | 50 × (10 + 11) = 1050 | error |
+| `(a{501}){2}` | 2 × 501 = 1002 | error |
 
 ## Character classes
 

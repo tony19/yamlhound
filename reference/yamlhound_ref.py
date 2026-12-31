@@ -9,14 +9,15 @@ How it is built:
   long PyYAML methods are written as (old text, new text) pairs, applied to the
   installed source. A pair that doesn't match exactly is an error.
 - yamllint's modules get a stand-in for `yaml` whose loaders are the active
-  one. The config module keeps the real `yaml`, so config files always follow
-  compat rules.
+  one. The config module gets PyYAML's own rules, so config files always follow
+  compat rules, plus a limit on merge keys.
 """
 
 import argparse
 import codecs
 import inspect
 import locale
+import math
 import os
 import re
 import sys
@@ -520,6 +521,7 @@ ENCODINGS = {'utf_8', 'utf8', 'utf_8_sig',
 # What the original can load is limited by Python's stack, at about these.
 MAX_NESTED = 490
 MAX_EXTENDS = 489
+MAX_MERGE_DEPTH = 490
 NOT_A_STRING = '%s names should be strings'
 
 
@@ -534,6 +536,59 @@ class FilePatterns(GitIgnoreSpec):
                 raise YamlLintConfigError(
                     f'invalid config: invalid file pattern "{line}"') from e
         return super().from_lines(lines)
+
+
+class MergedTooDeeply(Exception):
+    pass
+
+
+class ConfigLoader(yaml.SafeLoader):
+    """What yaml.safe_load uses, with a limit on merge keys."""
+
+    def __init__(self, stream):
+        super().__init__(stream)
+        self.merge_depths = {}
+
+    def flatten_mapping(self, node):
+        if self.merge_depth(node) > MAX_MERGE_DEPTH:
+            raise MergedTooDeeply
+        super().flatten_mapping(node)
+
+    def merge_depth(self, node):
+        """0 without <<, else 1 more than the deepest mapping it merges.
+
+        Infinite if it merges itself. Not recursive, because of the stack.
+        Found before anything is merged, which removes the <<.
+        """
+        depths = self.merge_depths
+        waiting = [node]
+        while waiting:
+            current = waiting[-1]
+            if current not in depths:
+                depths[current] = None              # waiting for the others
+                waiting += [m for m in merged_by(current) if m not in depths]
+                continue
+            waiting.pop()
+            if depths[current] is None:
+                depths[current] = max((
+                    1 + (math.inf if depths[m] is None else depths[m])
+                    for m in merged_by(current)), default=int(bool(merge_keys(current))))
+        return depths[node]
+
+
+def merge_keys(node):
+    return [(key, value) for key, value in node.value
+            if key.tag == 'tag:yaml.org,2002:merge']
+
+
+def merged_by(node):
+    """The mappings that PyYAML merges into this one."""
+    # Of keys with the same text, the last one counts.
+    values = {str(key.value): value for key, value in merge_keys(node)}.values()
+    found = []
+    for value in values:
+        found += value.value if isinstance(value, yaml.SequenceNode) else [value]
+    return [n for n in found if isinstance(n, yaml.MappingNode)]
 
 
 class Config(config.YamlLintConfig):
@@ -554,7 +609,7 @@ class Config(config.YamlLintConfig):
     def parse(self, raw_content):
         check_nesting(raw_content)
         super().parse(raw_content)
-        conf = yaml.safe_load(raw_content)
+        conf = load_yaml(raw_content)
         if 'compat' in conf:
             if not isinstance(conf['compat'], bool):
                 raise YamlLintConfigError(
@@ -571,6 +626,10 @@ class Config(config.YamlLintConfig):
                     raise YamlLintConfigError(
                         f'invalid config: option "{option}" of "{rule}": '
                         f'unsupported regular expression "{pattern}"')
+
+
+def load_yaml(text):
+    return yaml.load(text, Loader=ConfigLoader)
 
 
 def check_nesting(raw_content):
@@ -626,13 +685,24 @@ def config_message(error):
         text = f'file is not valid {encoding_name(cause)}'
     elif isinstance(cause, OSError):
         text = str(cause)
+    elif isinstance(cause, MergedTooDeeply):
+        text = 'merged too deeply'
     else:
         text = 'a value is not valid'
     return f'invalid config: {text}'
 
 
-def load_config(*args, **kwargs):
-    """What the command line calls. Every failure becomes a config error."""
+def is_user_config(path):
+    """Is there a config for the user? Only called if there is no other."""
+    name = os.environ.get('YAMLLINT_CONFIG_FILE', '').partition('/')[0]
+    if name.startswith('~') and name != '~':
+        check_encoding_name()
+        raise YamlLintConfigError(
+            f'{name} in YAMLLINT_CONFIG_FILE is not supported')
+    return os.path.isfile(path)
+
+
+def check_encoding_name():
     encoding = os.environ.get('YAMLLINT_FILE_ENCODING')
     if encoding is not None:
         if encoding.lower().replace('-', '_') not in ENCODINGS:
@@ -640,6 +710,11 @@ def load_config(*args, **kwargs):
                 f'unsupported YAMLLINT_FILE_ENCODING "{encoding}"')
         print('YAMLLINT_FILE_ENCODING is meant for temporary workarounds',
               file=sys.stderr)
+
+
+def load_config(*args, **kwargs):
+    """What the command line calls. Every failure becomes a config error."""
+    check_encoding_name()
     Config.extends = 0
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(20000)    # so that only the limits above count
@@ -708,6 +783,13 @@ def encode_surrogates(error):
     return out, error.end
 
 
+def print_in_order(*values, file=None):
+    """For the command line: stdout comes first, and so do its errors."""
+    if file is sys.stderr and sys.stdout:
+        sys.stdout.flush()
+    print(*values, file=file)
+
+
 ORIGINAL = {}
 
 
@@ -747,6 +829,7 @@ def install():
         rule.check = without_crashes(rule.check)
 
     config.YamlLintConfig = Config
+    config.yaml = types.SimpleNamespace(safe_load=load_yaml)
     config.GitIgnoreSpec = FilePatterns
     config.get_extended_config_file = get_extended_config_file
     config.validate_rule_conf = validate_rule_conf
@@ -754,6 +837,10 @@ def install():
     cli.APP_NAME, cli.APP_VERSION = NAME, VERSION
     cli.APP_DESCRIPTION = cli.APP_DESCRIPTION.replace('yamllint', NAME)
     cli.YamlLintConfig = load_config
+    cli.print = print_in_order
+    cli.is_user_config = is_user_config
+    cli.run = patched(cli.run, ('os.path.isfile(user_global_config)',
+                                'is_user_config(user_global_config)', 1))
     names = {**vars(argparse), 'ArgumentParser': ArgumentParser}
     cli.argparse = types.SimpleNamespace(**names)
 
@@ -761,9 +848,22 @@ def install():
 def main(argv=None):
     install()
     ArgumentParser.compat = None
-    sys.stdout.reconfigure(errors='yamlhound')
     warnings.simplefilter('ignore')     # Python's own, about regex and codecs
-    cli.run(argv)
+    if sys.stdout is None:              # closed: print() does nothing
+        cli.run(argv)
+    sys.stdout.reconfigure(errors='yamlhound')
+    try:
+        try:
+            cli.run(argv)
+        finally:
+            sys.stdout.flush()
+    except BrokenPipeError:
+        raise
+    except OSError as e:
+        print(e, file=sys.stderr)
+        # What is left can't be written, and Python would try at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(255)
 
 
 if __name__ == '__main__':

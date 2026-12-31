@@ -41,7 +41,8 @@ class Parser:
         tree = self.any(0)
         if self.at < len(self.text):
             raise Unsupported('unbalanced )')
-        check_copies(tree, 1)
+        if repeats(tree) > MAX_REPEAT:
+            raise Unsupported('too many repeats')
         return tree
 
     def peek(self, text):
@@ -166,14 +167,12 @@ class Parser:
         return self.escape() if char == '\\' else ('char', char)
 
 
-def check_copies(item, copies):
-    """Limits what {m,n} expands to, counting nested ones together."""
-    if item[0] == 'repeat':
-        copies *= max(item[2], item[3] or 0, 1)
-        if copies > MAX_REPEAT:
-            raise Unsupported('too many repeats')
-        check_copies(item[1], copies)
-    elif item[0] == 'any':
-        for branch in item[1]:
-            for part in branch:
-                check_copies(part, copies)
+def repeats(item):
+    """How much {m,n} makes the pattern grow. REGEX.md has the rules."""
+    if item[0] == 'any':
+        return sum(repeats(part) for branch in item[1] for part in branch)
+    if item[0] != 'repeat':
+        return 0
+    inner = repeats(item[1])
+    largest = max(item[2], item[3] or 0)
+    return inner if largest < 2 else largest * max(inner, 1)
