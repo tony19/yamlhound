@@ -1,0 +1,225 @@
+"""Small documents for extra.py, which lints each with two configs.
+
+Each is close to the edge of a fix in section 3 of the behaviour spec.
+"""
+
+DOCUMENTS = {
+    # Tabs between tokens
+    'f1': {
+        'eq': 'a:\n  b:\n  \tc\n',
+        'eq2': 'a:\n\tb\n',
+        'ok': 'a:\n \tb\n',
+        'flow': 'a:\n  b: [\n  \tc]\n',
+        'flow0': 'a: [\n\tc]\n',
+        'key': '-\ta: 1\n',
+        'key2': '\ta: 1\n',
+        'seq': '-\t- a\n',
+        'q': '?\ta\n:\tb\n',
+        'blk': 'a: |\n  x\n\t\nb: 1\n',
+        'blk2': 'a: |\n  x\n# c\n\t\nb: 1\n',
+        'blk3': 'a: |\n  x\n\t# c\nb: 1\n',
+        'hash': 'a: b\t#c\n\t# d\n',
+        'only': '\t\na: 1\n \t \nb: 1\n',
+    },
+    # Tabs inside and after plain scalars
+    'f2': {
+        'cont': 'a: x\n\ty\n',
+        'cont2': 'a:\n  b: x\n   \ty\n',
+        'cont3': 'a:\n  b: x\n \ty\n',
+        'key': 'a: x\n  \ty: z\n',
+        'key2': 'x\n\ty: z\n',
+        'end': 'a: x\t\nb: x\t \t# c\n',
+        'in': 'a\tb: 1\na\tb: 2\na b: 3\n',
+        'k': 'x\n  \ty: z\n',
+        'k2': 'a:\n  x\n    \ty: z\n',
+        'k3': '- x\n \ty: 1\n',
+        'k4': '- x\n\n   \ty: 1\n',
+        'value': 'x\n\t: z\n',
+        'value-indented': 'a:\n  x\n   \t: z\n',
+    },
+    # Tabs after tags, directives and block scalar headers
+    'f3': {
+        'basic': '%YAML\t1.2\t\n%TAG\t!e!\tt:x\t\n---\n- !e!a\tb\n- |\t\n x\n- >-\t# c\n x\n- |2\t\n   x\n',
+        'hdrc': '- |\t#c\n x\n',
+    },
+    # U+0085, U+2028 and U+2029 are not line breaks
+    'f4': {
+        'q': 'a: "x\u2028y"\nb:  1\n',
+        'q2': "a: 'x\u2029\u2029y'\nb:  1\n",
+        'p': 'a: x\u2028y\nb:  1\n',
+        'k': 'a: |\n  x\u2028  y\nb:  1\n',
+        'c': '# x\u2028y\nb:  1\n',
+    },
+    # ? inside plain scalars in flow
+    'f5': {
+        'basic': '[a?b, a?, ?a, a ?b]\n',
+        'b': '{a?: b, c? : d}\n',
+    },
+    # : and ? in flow
+    'f6': {
+        'basic': '- [::1, :a, a:b, "a":b, [a]:b, {a: b}:c, *a:b]\n',
+        'b': '- {"a":1, [b]:2, {c: d}:3, ? e, ?f: g, ?: 1}\n',
+        'c': '- [?]\n- [? a]\n- {?}\n',
+        'd': "- ['a':b]\n- [a :b]\n",
+        'e': '- [&b "x", *b:c]\n',
+        'q': '[?]\n',
+        'q2': '[a, ?, b]\n',
+        'q3': '{?, b}\n',
+        'q4': '{?}\n',
+        'j': '[[b]:1, {a: 1}:2]\n',
+    },
+    # Anchor names
+    'f7': {
+        'basic': '- &a.b: x\n- &\u00e9 y\n- *a.b\n- &a:: z\n- {*a:b}\n- {&c:d e}\n- [*a , *a]\n',
+        'b': '- &a: b\n- {&a: b}\n- &a[ b\n',
+        'a': '{&c:d e}\n',
+        'b-more': '[&c:d : e]\n',
+        'c': '- &c:d e\n- {*c:d}\n',
+        'd': '- &c:d e\n- [*c:d]\n',
+        'e': '{&a:b c: d}\n',
+        'f': '[&a:b "x"]\n',
+    },
+    # Tags in flow
+    'f8': {
+        'basic': '- [!!str, !a]\n- {a: !!str}\n- {!a b: c}\n- !If[x, y]\n',
+        'b': '- [!a[b] c]\n',
+        'v': '- [!<a,b> c]\n',
+        'v2': '- [!<a,b>]\n',
+        't': '%TAG !e! t:[x,]\n---\n[!e!a, b]\n',
+        'n': '[!, a]\n',
+        'v-more': '[!<a,b> c, d]\n',
+        'w': '{!<a]b> c: d}\n',
+    },
+    # # in tags
+    'f9': {
+        'basic': '%TAG !e! t:a#b\n---\n- !e!a#b c\n- !<a#b> c\n',
+    },
+    # Byte order marks before documents
+    'f10': {
+        'a': 'a\n\ufeff---\nb\n',
+        'b': 'a\n\ufeff...\nb\n',
+        'c': 'a: 1\n\ufeff',
+        'd': 'a: 1\n\ufeffb: 2\n',
+        'e': '"a"\n\ufeff# c\n---\nb\n',
+        'f': 'a: 1\n...\n\ufeffb: 1\n',
+        'g': '%YAML 1.2\n\ufeff---\na\n',
+        'h': 'a\n\ufeff\n\ufeff---\nb:  1\n',
+        'i': 'a: |\n x\n\ufeff---\nb\n',
+        'j': '[a,\n\ufeff b]\n',
+        'k': '\n\ufeffa:  1\n',
+        'l': '# c\n\ufeffa:  1\n',
+        'm': '\ufeff\ufeffa:  1\n',
+        'd-more': '# c\n\ufeffa: 1\n',
+        'e-more': '\n\ufeffa: 1\n',
+        'f-more': 'a\n...\n\ufeffb: 1\nc:  1\n',
+        'g-more': 'a\n...\n\ufeff# x\n\ufeffb: 1\n',
+        'h-more': 'a: 1\n...\n\ufeff%YAML 1.2\n---\nb\n',
+        'i-more': '\n\ufeff---\na\n',
+        'j-more': 'a\n---\n\ufeffb: 1\n',
+    },
+    # Content after ...
+    'f11': {
+        'a': 'a\n...\nb\n',
+        'b': 'a\n... b\n',
+        'c': '...\n',
+        'd': '...\n...\na\n',
+        'e': 'a\n...\n...\nb:  1\n',
+        'f': 'a\n...\n%YAML 1.2\nb\n',
+        'g': '---\na\n...\n- b\n...\n',
+        'h': '... # c\n',
+        'i': 'a\n... # c\nb\n',
+    },
+    # Long and multi-line keys in {}
+    'f12': {
+        'long-low': 'a:\n  {\n' + 'k' * 1030 + ': 1}\n',
+        'long-indented': 'a:\n  {\n   ' + 'k' * 1030 + ': 1}\n',
+        'in': 'a:\n  {b\n  : 1}\n',
+        'first': 'a: {\n b\n  : 1}\n',
+        'first2': 'a:\n  c: {\nb\n    : 1}\n',
+        'first3': 'a:\n  c: {\nb: 1}\n',
+        'mid': 'a:\n  {b\nx\n   : 1}\n',
+        'q': 'a:\n  {"b\nx"\n   : 1}\n',
+        'seq': '[a\n: 1]\n',
+        'seq2': '{a: [b\n : 1]}\n',
+        'seq3': '[{a\n : 1}]\n',
+        'c': '{"a" # x\n : 1}\n',
+        'long': '[{' + 'k' * 1030 + ': 1}, {"' + 'k' * 1030 + '": 1}]\n',
+        'a': 'x:\n  {a\n b: 1}\n',
+        'b': 'x:\n  {a b\n : 1}\n',
+        'c-more': 'x:\n- {a\n  : 1}\n',
+        'd': '- {a\n: 1}\n',
+    },
+    # Unindented block scalars
+    'f13': {
+        'end': '--- |\nfoo\n---\nb\n',
+        'end2': '--- >\nfoo\n...\nb: 1\n',
+        'more': '--- |\n  foo\nbar\n',
+        'more2': '--- |\n\n foo\n',
+        'hash': '--- |\n# foo\n%x\n',
+        '1': '--- |1\n foo\n',
+        '1b': '--- |1\nfoo\n',
+        'cr': '--- |\r\nfoo\r\n---\r\nb\r\n',
+        'dash': '--- |\n---a\n--- b\n',
+        'plain': '|\nfoo\n',
+        'ind': '--- |\nfoo\n---\na:\n   b: 1\n',
+        'a': '--- >\nfoo\n\nbar\n...\n',
+        'b': '--- |-\nfoo\n--- |+\nbar\n\n',
+    },
+    # DEL and U+0080 to U+009F
+    'f14': {
+        'c': 'a: 1  # \x7f\n',
+        'c85': 'a: 1  # \u0080\n',
+        '9f': '- "\x7f\u0080\u0084\u0086\u009f"\n- \'\u009f\'\n',
+        'k': '"\u009f": 1\n\u009f: 1\n',
+        'tag': '!a\x7f b\n',
+        'esc': '- "\\\x7f"\n',
+        'uffff': '- "\uffff"\n',
+        'blk': '- |\n x\x7f\n',
+        '01': '- "\x01"\n',
+        'late': '- [\n- \x7f\n',
+        'a': '"a\x7f": 1\n',
+        'b': '# \u009f\na: 1\n',
+    },
+    # Directive names
+    'f15': {
+        'basic': '%a.b c\n%\u00e9\n%YAML1.2\n---\na\n',
+    },
+    # Several fixes at once, or next to the fallback of policy 2
+    'policy': {
+        '1': 'a: 1\u0085b:  2\n',
+        '2': 'a: 1\u0085b: "x\ty"\nc:  "a?b"\n',
+        '3': '- [?"a: b: c"]\n- "x"\n',
+        '4': '- &a:b - c\n',
+        '5': '- {a: !!str, , b}\n- "c?d"\n',
+        '6': '|\n%TAG !e! t:x\n---\n!e!a b\n',
+        '7': '\n\ufeff%a\n',
+        '8': 'a: 1\u0085b: 2\u0085c: [\n',
+        '9': '- "a"\u2028- b\u2028- [?"c: d: e"]\n',
+        '10': '[!a[b] c]\n',
+        '11': '{? a #c\n:b}\n',
+        '12': '{&x :"a: b: c"}\n',
+        '13': '{&a:"b: c: d"}\n',
+    },
+    # How rules see the fixes (section 4)
+    'rules': {
+        'inline-tab': 'a:\thttp://xxxxxxxxxxxxxx\n',
+        'inline-tab2': 'a: http://xxxxxxxxxxxx\t# y\n',
+        'inline-flow': '{a: http://x/?yyyyyy}\n',
+        'q-tab': '- "a\\tb"\n- "x\ty"\n- "a\u0085b"\n- "a\\N"\n- "a\u2028b"\n- "a\ufeffb"\n'
+                 '- "\\ufeff"\n- "\\ufeffa"\n- "&a.b c"\n- ["a?b", "a:b", "::1", "?a"]\n',
+        'q-key': '"a b": "c?d"\n',
+        'ind': 'a:\n \tb\nc:\n   d: 1\n',
+        'ind2': 'a:\n  - \tb\nc:\n    - d\n',
+        'ind3': 'a: |\n  \tx\nb:\n    c: 1\n',
+        'ind4': 'a:\n    \t"b"\nc:\n  d: 1\n',
+    },
+    # Errors that both modes report
+    'syntax': {
+        'tag': '%TAG !e! t:x\n%TAG !e! t:y\n---\na\n',
+        'tag2': '!f!a b\n',
+        'yam': '%YAML 1.1\n%YAML 1.1\n---\na\n',
+        'de': '---\na\n...x\n',
+        'sep': 'a: "b\n--- c"\n',
+        'sep2': "a: 'b\n...\nc'\n",
+    },
+}

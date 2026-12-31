@@ -14,6 +14,8 @@ yamllint with behaviour sections 3 and 4. It is slow but short, easy to review, 
 | T5 | Rust vs Blood | Identical stdout, stderr and exit code in both modes, on everything including fuzz |
 
 **Allowlist:** any other difference must be in a committed list with a test. New entries need the user's approval.
+Cases that use something the original lacks or that behaviour section 5 changes, such as `-j` or an unsupported regular
+expression, are marked as such instead. They must still equal the patched reference exactly.
 
 **Inputs:** yamllint's own test cases, the YAML test suite, both corpora, and mutated files from fixed seeds.
 

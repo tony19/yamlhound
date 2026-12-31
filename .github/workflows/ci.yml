@@ -84,3 +84,21 @@ jobs:
       - name: Lint our own YAML with the original
         run: .venv/bin/yamllint --strict .github .yamllint
       - run: .venv/bin/python -m unittest discover -s bench -p 'test_*.py'
+
+  conformance:
+    # Compares the implementations with the original and the reference.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: tests/setup.sh
+      - run: .cache/ref/bin/python -m unittest discover -s reference
+      - run: .cache/ref/bin/python reference/suite_report.py
+      - run: git diff --exit-code reference/SUITE.md
+      - run: .cache/ref/bin/python -m unittest discover -s tests -p 'test_*.py'
+      - run: cargo build --locked --release
+        working-directory: impl/rust
+      - run: .cache/ref/bin/python tests/check.py impl/rust/target/release/yamlhound --fuzz 1:4000

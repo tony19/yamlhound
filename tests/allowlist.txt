@@ -1,0 +1,17 @@
+# Differences we accept. New entries need the user's approval, see
+# docs/specs/testing.md.
+#
+# comparison  case  hash of the case  hash of the accepted output  reason
+#
+# all.txt in the folder of a failing run has the first four. The comparison is
+# the left program and the mode, such as original-compat. The run fails if an
+# entry is unused or repeated, or if the case or the output has changed. Hangs,
+# crashes and failures of policy 2 can't be allowed.
+
+original-compat yamllint/test_cli.CommandLineTestCase.test_run_with_locale/1271 fa36b4834feb 6a241d7c4c7b behaviour spec section 5: only C and POSIX work as locale
+original-compat yamllint/test_cli.CommandLineTestCase.test_run_with_locale/1272 1eea8a40a58e 6a241d7c4c7b behaviour spec section 5: only C and POSIX work as locale
+original-compat yamllint/test_key_ordering.KeyOrderingTestCase.test_locale_accents/748 3890779a2f7e 6a241d7c4c7b behaviour spec section 5: only C and POSIX work as locale
+original-compat yamllint/test_key_ordering.KeyOrderingTestCase.test_locale_accents/749 26f701aefcc9 6a241d7c4c7b behaviour spec section 5: only C and POSIX work as locale
+original-compat yamllint/test_key_ordering.KeyOrderingTestCase.test_locale_case/750 ea1b22f454a7 6a241d7c4c7b behaviour spec section 5: only C and POSIX work as locale
+original-compat yamllint/test_key_ordering.KeyOrderingTestCase.test_locale_case/751 2206615234c6 6a241d7c4c7b behaviour spec section 5: only C and POSIX work as locale
+original-compat yamllint/test_cli.CommandLineTestCase.test_run_version/1258 098209f5649c 0ea5dbbfacc3 behaviour spec section 1: --version prints yamlhound and its own version
