@@ -6,6 +6,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BLOOD_VERSION: 0.0.28
+
 concurrency:
   group: perf-${{ github.ref }}
   cancel-in-progress: true
@@ -32,4 +35,37 @@ jobs:
           python3 bench/compare.py
           --base base/impl/rust/target/release/yamlhound
           --head impl/rust/target/release/yamlhound
+          --summary "$GITHUB_STEP_SUMMARY"
+
+  blood:
+    # The same for the Blood version.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - run: |
+          curl --proto '=https' -sSfL -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood build --opt 3 --lto full -o yamlhound
+        working-directory: impl/blood
+      - run: |
+          if [ -f package.blood ]; then
+            blood build --opt 3 --lto full -o yamlhound
+          else
+            echo "::notice::No Blood package in the base yet"
+          fi
+        working-directory: base/impl/blood
+      - run: >-
+          python3 bench/compare.py
+          --base base/impl/blood/yamlhound
+          --head impl/blood/yamlhound
           --summary "$GITHUB_STEP_SUMMARY"

@@ -1,8 +1,8 @@
 """Compare two yamlhound builds on the same machine.
 
 Runs the builds in turn on generated YAML and compares CPU time. Exits 1 if the
-new build is slower by more than the threshold. Skips, and says so, if either
-build can't lint yet.
+new build is slower by more than the threshold. Skips, and says so, if the base
+build doesn't exist or can't lint yet.
 """
 import argparse
 import os
@@ -56,7 +56,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         write_corpus(pathlib.Path(tmp))
         builds = {'base': os.path.abspath(args.base), 'head': os.path.abspath(args.head)}
-        codes = {name: cpu_time(path, tmp)[1] for name, path in builds.items()}
+        # A base build that doesn't exist can't lint either.
+        codes = {name: cpu_time(path, tmp)[1] if name == 'head' or os.path.exists(path) else None
+                 for name, path in builds.items()}
         if codes['base'] in LINTED and codes['head'] not in LINTED:
             text, failed = f"Failed: the new build exits {codes['head']}.", True
         elif codes['base'] not in LINTED:
