@@ -48,44 +48,79 @@ pub enum RuleId {
 /// A set of rules is a number with one bit for each.
 pub fn RuleId.bit(id: RuleId) -> u32 { 1 << id.index().to_u32() }
 
+@derive(Copy)
 pub struct Problem {
     line: u32
     column: Wide
     level: Level
-    text: Vec<u8>
     /// `None` for syntax errors.
     rule: Option<RuleId>
+    /// Its place in the texts of the report.
+    priv text_start: u64
+    priv text_end: u64
 }
 
 /// Collects the problems that rules find.
 pub struct Report {
-    problems: Vec<Problem>
+    problems: Vec<Problem> = []
+    /// The texts of all problems, one after the other. A rule adds the text first, and then the problem
+    /// with `finish`.
+    texts: Vec<u8> = []
+    priv finished: u64 = 0
     /// The rule that is running.
-    rule: RuleId = .Anchors
+    rule: Option<RuleId> = .None
     level: Level = .Error
 }
 
-/// `line` and `column` count from 1.
-pub fn Report.add(mut r: Report, line: u32, column: u32, text: [u8]) {
-    r.add_wide(line, Wide.of(column.to_i64()), text)
+pub fn Report.text(r: Report, problem: Problem) -> [u8] from { r } {
+    r.texts[problem.text_start..problem.text_end]
 }
 
-pub fn Report.add_wide(mut r: Report, line: u32, column: Wide, text: [u8]) {
-    r.problems.push(Problem { line, column, level: r.level, text: text.to_vec(), rule: .Some(r.rule) })
+/// Adds a problem with the text that was added to `texts`. `line` and `column` count from 1.
+pub fn Report.finish(mut r: Report, line: u32, column: Wide) {
+    let end = r.texts.len()
+    let problem = Problem {
+        line, column, level: r.level, rule: r.rule, text_start: r.finished, text_end: end
+    }
+    r.problems.push(problem)
+    r.finished = end
+}
+
+pub fn Report.finish_at(mut r: Report, mark: Mark) {
+    r.finish(mark.line + 1, Wide.of(mark.col.to_i64() + 1))
+}
+
+/// `line` and `column` count from 1.
+pub fn Report.add(mut r: Report, line: u32, column: u32, text: str) {
+    r.texts.push_str(text)
+    r.finish(line, Wide.of(column.to_i64()))
 }
 
 /// A problem at a mark, which counts from 0.
-pub fn Report.add_at(mut r: Report, mark: Mark, text: [u8]) { r.add(mark.line + 1, mark.col + 1, text) }
+pub fn Report.add_at(mut r: Report, mark: Mark, text: str) {
+    r.texts.push_str(text)
+    r.finish_at(mark)
+}
+
+/// A problem whose text has a value from the file between double quotes.
+pub fn Report.add_about(mut r: Report, mark: Mark, before: str, value: [u8], after: str) {
+    push_with_value(mut r.texts, before, value, after)
+    r.finish_at(mark)
+}
 
 /// A message with a value from the file between double quotes.
 pub fn with_value(before: str, value: [u8], after: str) -> Vec<u8> {
     let out: Vec<u8> = []
+    push_with_value(mut out, before, value, after)
+    out
+}
+
+pub fn push_with_value(mut out: Vec<u8>, before: str, value: [u8], after: str) {
     out.push_str(before)
     out.push('"')
     out.push_bytes(value)
     out.push('"')
     out.push_str(after)
-    out
 }
 
 /// yamllint crashes here. The rule reports nothing for this token or line, and must not have changed
@@ -94,28 +129,47 @@ pub fn with_value(before: str, value: [u8], after: str) -> Vec<u8> {
 pub struct Crash {}
 
 /// A token and its neighbours.
+@derive(Copy)
 pub struct View {
     src: Source
-    token: Token
-    prev: Option<Token>
-    next: Option<Token>
-    next_next: Option<Token>
+    tokens: [Token]
+    index: u64
 }
 
-priv fn kind_of(token: Option<Token>) -> Kind { if token is .Some(t) { t.kind } else { .MaybeKey } }
+@inline(always)
+pub fn View.token(v: View) -> view Token from { v } { v.tokens[v.index] }
+
+@inline(always)
+pub fn View.prev(v: View) -> Option<view Token> from { v } {
+    if v.index > 0 { .Some(v.tokens[v.index - 1]) } else { .None }
+}
+
+@inline(always)
+pub fn View.next(v: View) -> Option<view Token> from { v } {
+    if v.index + 1 < v.tokens.len() { .Some(v.tokens[v.index + 1]) } else { .None }
+}
+
+@inline(always)
+pub fn View.next_next(v: View) -> Option<view Token> from { v } {
+    if v.index + 2 < v.tokens.len() { .Some(v.tokens[v.index + 2]) } else { .None }
+}
 
 /// `MaybeKey` if there is no previous token.
-pub fn View.prev_kind(v: View) -> Kind { kind_of(v.prev) }
+pub fn View.prev_kind(v: View) -> Kind {
+    if v.index > 0 { v.tokens[v.index - 1].kind } else { .MaybeKey }
+}
 
 /// `MaybeKey` if there is no next token.
-pub fn View.next_kind(v: View) -> Kind { kind_of(v.next) }
+pub fn View.next_kind(v: View) -> Kind {
+    if v.index + 1 < v.tokens.len() { v.tokens[v.index + 1].kind } else { .MaybeKey }
+}
 
 /// Whether the token is a plain scalar without a tag.
-pub fn View.is_untagged_plain(v: View) -> bool { v.token.is_plain_scalar() && v.prev_kind() != .Tag }
+pub fn View.is_untagged_plain(v: View) -> bool { v.token().is_plain_scalar() && v.prev_kind() != .Tag }
 
 /// Whether a key token is a `?`.
 pub fn View.is_explicit_key(v: View) -> bool {
-    v.token.start.pos < v.token.end.pos && v.src.byte(v.token.start.at()) == '?'
+    v.token().start.pos < v.token().end.pos && v.src.byte(v.token().start.at()) == '?'
 }
 
 pub struct Comment {
@@ -160,6 +214,7 @@ pub fn Line.rest(line: Line) -> [u8] from { line } { line.src.text()[line.end..]
 /// The code points from one place to another.
 pub fn distance(src: Source, from: u64, to: u64) -> i64 {
     if from > to { return -distance(src, to, from) }
+    if to - from < 2 { return (to - from).to_i64() }
     char_count(src.bytes[from..to]).to_i64()
 }
 
@@ -185,16 +240,16 @@ pub fn Limit.check(limit: Limit, spaces: i64, line: u32, column: u32, mut report
 }
 
 pub fn check_spaces_after(v: View, limit: Limit, mut report: Report) {
-    let .Some(next) = v.next else { return }
-    let end = v.token.end
+    let .Some(next) = v.next() else { return }
+    let end = v.token().end
     if end.line != next.start.line { return }
     let spaces = distance(v.src, end.at(), next.start.at())
-    limit.check(spaces, v.token.start.line, next.start.col, mut report)
+    limit.check(spaces, v.token().start.line, next.start.col, mut report)
 }
 
 pub fn check_spaces_before(v: View, limit: Limit, mut report: Report) {
-    let .Some(prev) = v.prev else { return }
-    let start = v.token.start
+    let .Some(prev) = v.prev() else { return }
+    let start = v.token().start
     if prev.end.line != start.line || ends_after_newline(v.src, prev.end) { return }
     let spaces = distance(v.src, prev.end.at(), start.at())
     limit.check(spaces, start.line, start.col, mut report)

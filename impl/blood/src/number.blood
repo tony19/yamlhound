@@ -57,10 +57,9 @@ pub fn is_base64(text: [u8]) -> bool {
 }
 
 priv fn int_text(text: str, base: u32) -> str {
-    match parse_int(text, base) {
-        .Some(n) => n.to_text()
-        .None => "none"
-    }
+    let out: Vec<u8> = []
+    if parse_int(text, base) is .Some(n) { n.push_to(mut out) } else { return "none" }
+    out.into_str_lossy()
 }
 
 test "integers" {

@@ -16,13 +16,15 @@ pub enum EventKind {
     MappingEnd
 }
 
+@derive(Copy)
 pub struct Event {
     kind: EventKind
     start: Mark
-    anchor: Option<Token> = .None
-    tag: Option<Token> = .None
-    /// The scalar or alias. `None` for a scalar that isn't in the text.
-    token: Option<Token> = .None
+    /// The numbers of its tokens. 0 is for none, because that is always the start of the stream.
+    anchor: u64 = 0
+    tag: u64 = 0
+    /// The scalar or alias. None for a scalar that isn't in the text.
+    token: u64 = 0
 }
 
 /// What to parse next.
@@ -65,7 +67,7 @@ pub const YAML_TAG: [u8] = b"tag:yaml.org,2002:"
 
 /// The key is for hash tables whose keys come from a file.
 pub struct Parser {
-    scanner: Scanner
+    priv scan: view Scan
     /// The number of the next token.
     priv next: u64 = 0
     priv state: State = .StreamStart
@@ -75,29 +77,31 @@ pub struct Parser {
     priv hash_key: std.crypto.SipKey
     /// The line of the latest `...` (F11).
     priv ended_on: Option<u32> = .None
+    /// The latest event. It is changed in place, because copying it takes longer than the rest of the
+    /// work, and the syntax check doesn't even look at it.
+    priv event: Event = Event { kind: .StreamStart, start: Mark {} }
 }
 
-pub fn Parser.new(src: Source, hash_key: std.crypto.SipKey) -> Parser from { src } {
+pub fn Parser.new(scan: view Scan, hash_key: std.crypto.SipKey) -> Parser from { scan } {
     Parser {
-        scanner: Scanner.new(src)
+        scan
         states: []
         tag_handles: std.SecureMap.with_key<Vec<u8>, Vec<u8>>(hash_key)
         hash_key
     }
 }
 
-/// Parses everything. The scanner keeps the tokens.
+/// Parses everything.
 pub fn Parser.check(mut p: Parser) -> Option<SyntaxError> {
-    while true {
-        let event = p.next_event() catch { error => return .Some(error) }
-        if event.is_none() { break }
+    while p.state != .End {
+        p.advance() catch { error => return .Some(error) }
     }
     .None
 }
 
 /// The full text of a tag, still with its `%` escapes. Only for a tag of the latest event.
 pub fn Parser.full_tag(p: Parser, tag: Token) -> Vec<u8> {
-    let bytes = p.scanner.src.bytes
+    let bytes = p.scan.src.bytes
     let handle = tag.tag_handle(bytes)
     let out: Vec<u8> = []
     if p.tag_handles.index_of_slice_opt(handle) is .Some(index) {
@@ -116,21 +120,42 @@ priv fn Parser.is_known_handle(p: Parser, handle: [u8]) -> bool {
     p.tag_handles.index_of_slice_opt(handle).is_some()
 }
 
-priv fn Parser.peek(mut p: Parser) -> Token fails { SyntaxError } {
-    p.scanner.token(p.next)? ?? Token { kind: .StreamEnd, start: Mark {}, end: Mark {} }
+/// The number of the next token, if there is one.
+@inline
+priv fn Parser.peek_index(p: Parser) -> u64 fails { SyntaxError } {
+    if p.next >= p.scan.tokens.len() { fail p.no_token() }
+    p.next
 }
 
-priv fn Parser.take(mut p: Parser) -> Token fails { SyntaxError } {
-    let token = p.peek()?
-    p.next += 1
-    token
+/// The error of the scanner. There is always one, because nothing looks for a token after the end.
+@cold
+priv fn Parser.no_token(p: Parser) -> SyntaxError {
+    if p.scan.error is .Some(error) { return error.clone() }
+    SyntaxError.new(Mark {}, "unexpected end")
 }
 
-priv fn Parser.take_if(mut p: Parser, kind: Kind) -> Option<Token> fails { SyntaxError } {
-    let token = p.peek()?
-    if token.kind != kind { return .None }
+@inline
+priv fn Parser.kind(p: Parser) -> Kind fails { SyntaxError } { p.scan.tokens[p.peek_index()?].kind }
+
+/// The place of the next token.
+@inline
+priv fn Parser.start(p: Parser) -> Mark fails { SyntaxError } { p.scan.tokens[p.peek_index()?].start }
+
+/// Whether the next token is of this kind. If so, the parser moves on.
+@inline
+priv fn Parser.take_if(mut p: Parser, kind: Kind) -> bool fails { SyntaxError } {
+    if p.kind()? != kind { return false }
     p.next += 1
-    .Some(token)
+    true
+}
+
+/// The token before the next one.
+@inline
+priv fn Parser.taken(p: Parser) -> view Token from { p } { p.scan.tokens[p.next - 1] }
+
+@inline
+priv fn Parser.set_event(mut p: Parser, kind: EventKind, start: Mark) {
+    p.event = Event { kind, start }
 }
 
 priv fn Parser.pop_state(mut p: Parser) { p.state = p.states.try_pop() ?? .End }
@@ -138,20 +163,24 @@ priv fn Parser.pop_state(mut p: Parser) { p.state = p.states.try_pop() ?? .End }
 /// The next event, or `None` after the end of the stream.
 pub fn Parser.next_event(mut p: Parser) -> Option<Event> fails { SyntaxError } {
     if p.state == .End { return .None }
-    .Some(p.parse()?)
+    p.advance()?
+    .Some(p.event)
 }
 
-priv fn Parser.parse(mut p: Parser) -> Event fails { SyntaxError } {
+pub fn Parser.token(p: Parser, number: u64) -> Token { p.scan.tokens[number] }
+
+priv fn Parser.advance(mut p: Parser) fails { SyntaxError } {
     match p.state {
         .StreamStart | .End => {
+            p.set_event(.StreamStart, p.start()?)
+            p.next += 1
             p.state = .ImplicitDocumentStart
-            Event { kind: .StreamStart, start: p.take()?.start }
         }
         .ImplicitDocumentStart => p.first_document_start()?
         .DocumentStart => p.document_start()?
         .DocumentContent => p.document_content()?
         .DocumentEnd => p.document_end()?
-        .BlockNode => p.node(.Block)?
+        .BlockNode => p.node(.DocumentEnd, .Block)?
         .BlockSequenceFirstEntry => {
             p.next += 1
             p.block_sequence_entry()?
@@ -164,7 +193,8 @@ priv fn Parser.parse(mut p: Parser) -> Event fails { SyntaxError } {
         }
         .BlockMappingKey => p.block_mapping_key()?
         .BlockMappingValue => {
-            p.value(.BlockMappingKey, .BlockOrIndentless, [.Key, .Value, .BlockEnd])?
+            let stops = Kind.Key.bit() | Kind.Value.bit() | Kind.BlockEnd.bit()
+            p.value(.BlockMappingKey, .BlockOrIndentless, stops)?
         }
         .FlowSequenceFirstEntry => {
             p.next += 1
@@ -172,88 +202,85 @@ priv fn Parser.parse(mut p: Parser) -> Event fails { SyntaxError } {
         }
         .FlowSequenceEntry => p.flow_sequence_entry(false)?
         .FlowSequencePairKey => {
-            let key = p.take()?
-            let stops: [Kind; 3] = [.Value, .FlowEntry, .FlowSequenceEnd]
-            p.node_unless(key.end, .FlowSequencePairValue, .Flow, stops)?
+            p.next += 1
+            let stops = Kind.Value.bit() | Kind.FlowEntry.bit() | Kind.FlowSequenceEnd.bit()
+            p.node_unless(.FlowSequencePairValue, .Flow, stops)?
         }
         .FlowSequencePairValue => {
-            p.value(.FlowSequencePairEnd, .Flow, [.FlowEntry, .FlowSequenceEnd])?
+            let stops = Kind.FlowEntry.bit() | Kind.FlowSequenceEnd.bit()
+            p.value(.FlowSequencePairEnd, .Flow, stops)?
         }
         .FlowSequencePairEnd => {
+            p.set_event(.MappingEnd, p.start()?)
             p.state = .FlowSequenceEntry
-            Event { kind: .MappingEnd, start: p.peek()?.start }
         }
         .FlowMappingFirstKey => {
             p.next += 1
             p.flow_mapping_key(true)?
         }
         .FlowMappingKey => p.flow_mapping_key(false)?
-        .FlowMappingValue => p.value(.FlowMappingKey, .Flow, [.FlowEntry, .FlowMappingEnd])?
+        .FlowMappingValue => {
+            p.value(.FlowMappingKey, .Flow, Kind.FlowEntry.bit() | Kind.FlowMappingEnd.bit())?
+        }
         .FlowMappingEmptyValue => {
+            p.set_event(.Scalar, p.start()?)
             p.state = .FlowMappingKey
-            Event { kind: .Scalar, start: p.peek()?.start }
         }
     }
 }
 
 // Documents
 
-priv fn Parser.first_document_start(mut p: Parser) -> Event fails { SyntaxError } {
-    match p.peek()?.kind {
+priv fn Parser.first_document_start(mut p: Parser) fails { SyntaxError } {
+    match p.kind()? {
         .Directive | .DocumentStart | .StreamEnd => return p.document_start()?
-        .DocumentEnd => if !p.scanner.src.compat { return p.document_start()? }
+        .DocumentEnd => if !p.scan.src.compat { return p.document_start()? }
         _ => {}
     }
     p.implicit_document()?
 }
 
-priv fn Parser.implicit_document(mut p: Parser) -> Event fails { SyntaxError } {
+priv fn Parser.implicit_document(mut p: Parser) fails { SyntaxError } {
     p.forget_tags()
-    p.states.push(.DocumentEnd)
+    p.set_event(.DocumentStart, p.start()?)
     p.state = .BlockNode
-    Event { kind: .DocumentStart, start: p.peek()?.start }
 }
 
-priv fn Parser.document_start(mut p: Parser) -> Event fails { SyntaxError } {
-    while p.take_if(.DocumentEnd)? is .Some(end) { p.ended_on = .Some(end.end.line) }
-    let first = p.peek()?
-    if first.kind == .StreamEnd {
+priv fn Parser.document_start(mut p: Parser) fails { SyntaxError } {
+    while p.take_if(.DocumentEnd)? { p.ended_on = .Some(p.taken().end.line) }
+    let kind = p.kind()?
+    let start = p.start()?
+    if kind == .StreamEnd {
         p.next += 1
         p.state = .End
-        return Event { kind: .StreamEnd, start: first.start }
+        p.set_event(.StreamEnd, start)
+        return
     }
     // F11
-    let is_later = p.ended_on is .Some(line) && line != first.start.line
-    if is_later && !p.scanner.src.compat && first.kind != .Directive && first.kind != .DocumentStart {
+    let is_later = p.ended_on is .Some(line) && line != start.line
+    if is_later && !p.scan.src.compat && kind != .Directive && kind != .DocumentStart {
         return p.implicit_document()?
     }
     p.process_directives()?
-    let start = p.peek()?
-    if start.kind != .DocumentStart {
-        fail unexpected("expected '<document start>', but found", start)
-    }
-    p.next += 1
-    p.states.push(.DocumentEnd)
+    if !p.take_if(.DocumentStart)? { fail p.unexpected("expected '<document start>', but found") }
     p.state = .DocumentContent
-    Event { kind: .DocumentStart, start: first.start }
+    p.set_event(.DocumentStart, start)
 }
 
-priv fn Parser.document_content(mut p: Parser) -> Event fails { SyntaxError } {
-    let token = p.peek()?
-    match token.kind {
+priv fn Parser.document_content(mut p: Parser) fails { SyntaxError } {
+    match p.kind()? {
         .Directive | .DocumentStart | .DocumentEnd | .StreamEnd => {
-            p.pop_state()
-            Event { kind: .Scalar, start: token.start }
+            p.set_event(.Scalar, p.start()?)
+            p.state = .DocumentEnd
         }
-        _ => p.node(.Block)?
+        _ => p.node(.DocumentEnd, .Block)?
     }
 }
 
-priv fn Parser.document_end(mut p: Parser) -> Event fails { SyntaxError } {
-    let start = p.peek()?.start
-    p.ended_on = p.take_if(.DocumentEnd)?.map { move end => end.end.line }
+priv fn Parser.document_end(mut p: Parser) fails { SyntaxError } {
+    p.set_event(.DocumentEnd, p.start()?)
+    p.ended_on = if p.take_if(.DocumentEnd)? { .Some(p.taken().end.line) } else { .None }
     p.state = .DocumentStart
-    Event { kind: .DocumentEnd, start }
 }
 
 /// Not `clear()`: that takes time for all the space that was ever used.
@@ -266,16 +293,17 @@ priv fn Parser.forget_tags(mut p: Parser) {
 priv fn Parser.process_directives(mut p: Parser) fails { SyntaxError } {
     let has_version = false
     p.forget_tags()
-    while p.take_if(.Directive)? is .Some(directive) {
+    while p.take_if(.Directive)? {
+        let directive: Token = p.taken()
         if directive.style == .YamlDirective {
             if has_version { fail SyntaxError.new(directive.start, "found duplicate YAML directive") }
-            if !std.bytes.eq(yaml_version(directive, p.scanner.src.bytes).0, b"1") {
+            if !std.bytes.eq(yaml_version(directive, p.scan.src.bytes).0, b"1") {
                 let problem = "found incompatible YAML document (version 1.* is required)"
                 fail SyntaxError.new(directive.start, problem)
             }
             has_version = true
         } else if directive.style == .TagDirective {
-            let (handle, prefix) = tag_definition(directive, p.scanner.src.bytes)
+            let (handle, prefix) = tag_definition(directive, p.scan.src.bytes)
             if p.tag_handles.index_of_slice_opt(handle).is_some() {
                 fail about(directive.start, "duplicate tag handle", handle)
             }
@@ -286,66 +314,69 @@ priv fn Parser.process_directives(mut p: Parser) fails { SyntaxError } {
 
 // Nodes
 
-/// An empty scalar if one of `stops` comes next, or else a node.
-priv fn Parser.node_unless(mut p: Parser, mark: Mark, then: State, context: Context, stops: [Kind])
-    -> Event fails { SyntaxError } {
-    let next = p.peek()?.kind
-    if stops.any({ stop => stop == next }) {
-        p.state = then
-        return Event { kind: .Scalar, start: mark }
-    }
-    p.states.push(then)
-    p.node(context)?
+// `then` is the state after the node.
+
+/// An empty scalar if one of `stops`, a set of kinds, comes next, or else a node.
+priv fn Parser.node_unless(mut p: Parser, then: State, context: Context, stops: u32)
+    fails { SyntaxError } {
+    if stops & p.kind()?.bit() == 0 { return p.node(then, context)? }
+    let mark = p.taken().end
+    p.set_event(.Scalar, mark)
+    p.state = then
 }
 
 /// The value in a mapping, which may be missing together with its `:`.
-priv fn Parser.value(mut p: Parser, then: State, context: Context, stops: [Kind])
-    -> Event fails { SyntaxError } {
-    if p.take_if(.Value)? is .Some(value) {
-        return p.node_unless(value.end, then, context, stops)?
-    }
+priv fn Parser.value(mut p: Parser, then: State, context: Context, stops: u32)
+    fails { SyntaxError } {
+    if p.take_if(.Value)? { return p.node_unless(then, context, stops)? }
+    p.set_event(.Scalar, p.start()?)
     p.state = then
-    Event { kind: .Scalar, start: p.peek()?.start }
 }
 
-priv fn Parser.node(mut p: Parser, context: Context) -> Event fails { SyntaxError } {
-    let first = p.peek()?
-    let event = Event { kind: .Scalar, start: first.start }
-    if first.kind == .Alias {
+priv fn Parser.node(mut p: Parser, then: State, context: Context) fails { SyntaxError } {
+    let kind = p.kind()?
+    p.set_event(.Scalar, p.start()?)
+    if kind == .Alias {
+        p.event.kind = .Alias
+        p.event.token = p.next
         p.next += 1
-        p.pop_state()
-        event.kind = .Alias
-        event.token = .Some(first)
-        return event
+        p.state = then
+        return
     }
-    event.anchor = p.take_if(.Anchor)?
-    event.tag = p.take_if(.Tag)?
-    if event.tag is .Some(tag) {
-        if event.anchor.is_none() { event.anchor = p.take_if(.Anchor)? }
-        let handle = tag.tag_handle(p.scanner.src.bytes)
-        if !handle.is_empty() && !p.is_known_handle(handle) {
-            fail about(tag.start, "found undefined tag handle", handle)
-        }
+    if kind == .Anchor || kind == .Tag {
+        p.properties()?
+        kind = p.kind()?
     }
-
-    let token = p.peek()?
-    if token.kind == .Scalar {
+    if kind == .Scalar {
+        p.event.token = p.next
         p.next += 1
-        p.pop_state()
-        event.token = .Some(token)
-        return event
+        p.state = then
+        return
     }
-    if first_state(token.kind, context) is .Some(state) {
+    if first_state(kind, context) is .Some(state) {
         let is_mapping = state == .FlowMappingFirstKey || state == .BlockMappingFirstKey
-        event.kind = if is_mapping { .MappingStart } else { .SequenceStart }
+        p.event.kind = if is_mapping { .MappingStart } else { .SequenceStart }
+        p.states.push(then)
         p.state = state
-        return event
+        return
     }
-    if event.anchor.is_none() && event.tag.is_none() {
-        fail unexpected("expected the node content, but found", token)
+    if p.event.anchor == 0 && p.event.tag == 0 {
+        fail p.unexpected("expected the node content, but found")
     }
-    p.pop_state()
-    event
+    p.state = then
+}
+
+/// An anchor and a tag, in any order.
+priv fn Parser.properties(mut p: Parser) fails { SyntaxError } {
+    if p.take_if(.Anchor)? { p.event.anchor = p.next - 1 }
+    if !p.take_if(.Tag)? { return }
+    p.event.tag = p.next - 1
+    let tag: Token = p.taken()
+    if p.event.anchor == 0 && p.take_if(.Anchor)? { p.event.anchor = p.next - 1 }
+    let handle = tag.tag_handle(p.scan.src.bytes)
+    if !handle.is_empty() && !p.is_known_handle(handle) {
+        fail about(tag.start, "found undefined tag handle", handle)
+    }
 }
 
 /// What to parse after the start of the collection that begins with this token.
@@ -361,90 +392,83 @@ priv fn first_state(kind: Kind, context: Context) -> Option<State> {
     .None
 }
 
-priv fn Parser.finish(mut p: Parser, kind: EventKind, token: Token) -> Event {
+/// The token that ends a collection.
+priv fn Parser.end_collection(mut p: Parser, kind: EventKind) fails { SyntaxError } {
+    p.set_event(kind, p.start()?)
     p.pop_state()
-    Event { kind, start: token.start }
 }
 
 // Block collections
 
-priv fn Parser.block_sequence_entry(mut p: Parser) -> Event fails { SyntaxError } {
-    let token = p.take()?
-    match token.kind {
-        .BlockEntry => {
-            p.node_unless(token.end, .BlockSequenceEntry, .Block, [.BlockEntry, .BlockEnd])?
-        }
-        .BlockEnd => p.finish(.SequenceEnd, token)
-        _ => fail unexpected("expected <block end>, but found", token)
+priv fn Parser.block_sequence_entry(mut p: Parser) fails { SyntaxError } {
+    if p.take_if(.BlockEntry)? {
+        let stops = Kind.BlockEntry.bit() | Kind.BlockEnd.bit()
+        return p.node_unless(.BlockSequenceEntry, .Block, stops)?
     }
-}
-
-priv fn Parser.indentless_sequence_entry(mut p: Parser) -> Event fails { SyntaxError } {
-    let token = p.peek()?
-    if token.kind != .BlockEntry { return p.finish(.SequenceEnd, token) }
+    if p.kind()? != .BlockEnd { fail p.unexpected("expected <block end>, but found") }
+    p.end_collection(.SequenceEnd)?
     p.next += 1
-    let stops: [Kind; 4] = [.BlockEntry, .Key, .Value, .BlockEnd]
-    p.node_unless(token.end, .IndentlessSequenceEntry, .Block, stops)?
 }
 
-priv fn Parser.block_mapping_key(mut p: Parser) -> Event fails { SyntaxError } {
-    let token = p.take()?
-    match token.kind {
-        .Key => {
-            let stops: [Kind; 3] = [.Key, .Value, .BlockEnd]
-            p.node_unless(token.end, .BlockMappingValue, .BlockOrIndentless, stops)?
-        }
-        .BlockEnd => p.finish(.MappingEnd, token)
-        _ => fail unexpected("expected <block end>, but found", token)
+priv fn Parser.indentless_sequence_entry(mut p: Parser) fails { SyntaxError } {
+    if !p.take_if(.BlockEntry)? { return p.end_collection(.SequenceEnd)? }
+    let stops = Kind.BlockEntry.bit() | Kind.Key.bit() | Kind.Value.bit() | Kind.BlockEnd.bit()
+    p.node_unless(.IndentlessSequenceEntry, .Block, stops)?
+}
+
+priv fn Parser.block_mapping_key(mut p: Parser) fails { SyntaxError } {
+    if p.take_if(.Key)? {
+        let stops = Kind.Key.bit() | Kind.Value.bit() | Kind.BlockEnd.bit()
+        return p.node_unless(.BlockMappingValue, .BlockOrIndentless, stops)?
     }
+    if p.kind()? != .BlockEnd { fail p.unexpected("expected <block end>, but found") }
+    p.end_collection(.MappingEnd)?
+    p.next += 1
 }
 
 // Flow collections
 
-/// The token after the comma that must come before all entries but the first.
+/// Moves past the comma that must come before all entries but the first.
 priv fn Parser.next_entry(mut p: Parser, first: bool, end: Kind, expected: str)
-    -> Token fails { SyntaxError } {
-    let token = p.peek()?
-    if first || token.kind == end { return token }
-    if token.kind != .FlowEntry { fail unexpected(expected, token) }
-    p.next += 1
-    p.peek()?
+    fails { SyntaxError } {
+    if first || p.kind()? == end || p.take_if(.FlowEntry)? { return }
+    fail p.unexpected(expected)
 }
 
-priv fn Parser.flow_sequence_entry(mut p: Parser, first: bool) -> Event fails { SyntaxError } {
-    let token = p.next_entry(first, .FlowSequenceEnd, "expected ',' or ']', but got")?
-    if token.kind == .Key {
-        p.state = .FlowSequencePairKey
-        return Event { kind: .MappingStart, start: token.start }
+priv fn Parser.flow_sequence_entry(mut p: Parser, first: bool) fails { SyntaxError } {
+    p.next_entry(first, .FlowSequenceEnd, "expected ',' or ']', but got")?
+    match p.kind()? {
+        .Key => {
+            p.set_event(.MappingStart, p.start()?)
+            p.state = .FlowSequencePairKey
+        }
+        .FlowSequenceEnd => {
+            p.end_collection(.SequenceEnd)?
+            p.next += 1
+        }
+        _ => p.node(.FlowSequenceEntry, .Flow)?
     }
-    if token.kind != .FlowSequenceEnd {
-        p.states.push(.FlowSequenceEntry)
-        return p.node(.Flow)?
-    }
-    p.next += 1
-    p.finish(.SequenceEnd, token)
 }
 
-priv fn Parser.flow_mapping_key(mut p: Parser, first: bool) -> Event fails { SyntaxError } {
-    let token = p.next_entry(first, .FlowMappingEnd, "expected ',' or '}', but got")?
-    if token.kind == .Key {
-        p.next += 1
-        let stops: [Kind; 3] = [.Value, .FlowEntry, .FlowMappingEnd]
-        return p.node_unless(token.end, .FlowMappingValue, .Flow, stops)?
+priv fn Parser.flow_mapping_key(mut p: Parser, first: bool) fails { SyntaxError } {
+    p.next_entry(first, .FlowMappingEnd, "expected ',' or '}', but got")?
+    if p.take_if(.Key)? {
+        let stops = Kind.Value.bit() | Kind.FlowEntry.bit() | Kind.FlowMappingEnd.bit()
+        return p.node_unless(.FlowMappingValue, .Flow, stops)?
     }
-    if token.kind != .FlowMappingEnd {
-        p.states.push(.FlowMappingEmptyValue)
-        return p.node(.Flow)?
-    }
+    if p.kind()? != .FlowMappingEnd { return p.node(.FlowMappingEmptyValue, .Flow)? }
+    p.end_collection(.MappingEnd)?
     p.next += 1
-    p.finish(.MappingEnd, token)
 }
 
-/// An error that ends with the name of a token.
-priv fn unexpected(problem: str, token: Token) -> SyntaxError {
+/// An error about the next token, which ends with its name.
+@cold
+priv fn Parser.unexpected(p: Parser, problem: str) -> SyntaxError {
+    let token = p.scan.tokens[p.next]
     SyntaxError.new(token.start, "$problem '${token.kind.name()}'")
 }
 
+@cold
 priv fn about(mark: Mark, problem: str, text: [u8]) -> SyntaxError {
     SyntaxError.new(mark, "$problem ${repr(text).into_str_lossy()}")
 }

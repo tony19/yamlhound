@@ -4,15 +4,22 @@ priv fn hash_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
 }
 
+priv fn wide_text(n: Wide) -> str {
+    let out: Vec<u8> = []
+    n.push_to(mut out)
+    out.into_str_lossy()
+}
+
 /// The problems as `line:column text`, with `|` between them.
 priv fn problems(config: str, text: [u8]) -> str needs { std.os.Libc } {
     let loaded = Config.load(.Text(std.bytes.of_str(config)), .None, hash_key()) catch {
         error => return error.message.into_str_lossy()
     }
     let found: Vec<str> = []
-    for problem in lint(text.to_vec(), .None, loaded, b"") {
-        let message = problem.text.clone().into_str_lossy()
-        found.push("${problem.line}:${problem.column.to_text()} ${message}")
+    let report = lint(text.to_vec(), .None, loaded, b"")
+    for problem in report.problems {
+        let message = report.text(problem).to_vec().into_str_lossy()
+        found.push("${problem.line}:${wide_text(problem.column)} ${message}")
     }
     std.text.join(found, "|")
 }
@@ -174,6 +181,17 @@ test "repetitive input" {
         for i in 0..texts.len() {
             check_linear("text ${i}", config, texts[i])
             check_linear("text ${i}, compat", "${config}\ncompat: true", texts[i])
+        }
+    }
+}
+
+test "a mapping with many keys" {
+    provide { std.os.Libc } {
+        for count in 1..40 {
+            let text = "${numbered("k#: 1\n", count)}a: {k0: 1, k1: 2, k0: 3}\nk0: 1\n"
+            let inner = "${count + 1}:19 duplication of key \"k0\" in mapping"
+            let outer = "${count + 2}:1 duplication of key \"k0\" in mapping"
+            assert problems("rules: {key-duplicates: enable}", text) == "${inner}|${outer}"
         }
     }
 }

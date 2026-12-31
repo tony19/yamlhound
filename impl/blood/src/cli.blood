@@ -4,7 +4,7 @@ namespace yamlhound
 priv const EXIT_ERROR: u8 = 255
 priv const EXIT_USAGE: u8 = 2
 
-/// More files at once than this never help. It is also the most that `std.tasks` can do.
+/// More never help: `std.tasks` runs about one job for each CPU at once, and lets the others wait.
 priv const MAX_THREADS: u64 = 64
 
 priv const STDOUT: i32 = 1
@@ -176,27 +176,33 @@ priv fn expand_home(path: [u8]) -> Option<Vec<u8>> needs { std.sys.Env } {
 
 // Files
 
-priv fn find_files(items: [Vec<u8>], config: Config) -> Vec<Vec<u8>> needs { std.os.Libc } {
-    let files: Vec<Vec<u8>> = []
-    for item in items {
-        let path = argument_path(item)
-        if !is_folder(path) {
-            files.push(path)
-            continue
-        }
-        walk(path) { file =>
+/// Finds the files that the arguments name, one at a time.
+struct Finder {
+    items: [Vec<u8>]
+    config: view Config
+    next_item: u64 = 0
+    walk: Walk = Walk {}
+}
+
+fn Finder.next(mut f: Finder) -> Option<Vec<u8>> needs { std.os.Libc } {
+    while true {
+        while f.walk.next() is .Some(file) {
             let name = from_os(file)
-            if config.is_yaml_file(name) && !config.is_file_ignored(name) {
-                files.push(file.to_vec())
-            }
+            if f.config.is_yaml_file(name) && !f.config.is_file_ignored(name) { return .Some(file) }
         }
+        if f.next_item == f.items.len() { return .None }
+        let path = argument_path(f.items[f.next_item])
+        f.next_item += 1
+        if !is_folder(path) { return .Some(path) }
+        f.walk.start(path)
     }
-    files
+    .None
 }
 
 priv fn list_files(args: Args, config: Config) -> u8 needs { std.os.Libc } {
     let out: Vec<u8> = []
-    for file in find_files(args.files, config) {
+    let finder = Finder { items: args.files, config }
+    while finder.next() is .Some(file) {
         if config.is_file_ignored(from_os(file)) { continue }
         out.push_bytes(file)
         out.push('\n')
@@ -215,16 +221,16 @@ priv fn detect_format() -> Format needs { std.sys.Env, std.sys.Stdio } {
 // Linting
 
 @derive(Copy, Eq, Ord)
-priv enum Severity { Clean, Warning, Error }
+enum Severity { Clean, Warning, Error }
 
 /// The output for a file and its worst problem.
-priv struct FileResult {
+struct FileResult {
     text: Vec<u8> = []
     severity: Severity = .Clean
 }
 
 /// What is needed for each file.
-priv struct FileLinter {
+struct FileLinter {
     config: Config
     encoding: Option<Encoding>
     format: Format
@@ -248,15 +254,15 @@ priv fn FileLinter.lint_stdin(l: FileLinter) -> FileResult needs { std.os.Libc }
     l.lint(read_stdin()?, b"", b"stdin")
 }
 
-priv fn FileLinter.lint(l: FileLinter, move data: Vec<u8>, path: [u8], name: [u8]) -> FileResult {
-    let problems = lint(data, l.encoding, l.config, path)
+fn FileLinter.lint(l: FileLinter, move data: Vec<u8>, path: [u8], name: [u8]) -> FileResult {
+    let report = lint(data, l.encoding, l.config, path)
     let result = FileResult {}
-    for problem in problems {
+    for problem in report.problems {
         let severity: Severity = if problem.level == .Error { .Error } else { .Warning }
         result.severity = std.num.max(result.severity, severity)
     }
-    if l.no_warnings { problems.retain { problem => problem.level == .Error } }
-    write_problems(mut result.text, l.format, name, problems)
+    if l.no_warnings { report.problems.retain { problem => problem.level == .Error } }
+    write_problems(mut result.text, l.format, name, report)
     result
 }
 
@@ -296,20 +302,16 @@ priv fn Printer.show(mut p: Printer, move result: std.Result<FileResult, FatalEr
 
 priv fn lint_all(args: Args, move config: Config, encoding: Option<Encoding>) -> u8
     needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
-    let files = find_files(args.files, config)
     let format = args.format ?? detect_format()
     let linter = FileLinter { config, encoding, format, no_warnings: args.no_warnings }
-    let jobs = std.num.min(std.num.min(args.jobs, files.len()), MAX_THREADS)
+    let finder = Finder { items: args.files, config: linter.config }
     let printer = Printer { waiting: [] }
+    let jobs = std.num.min(args.jobs, MAX_THREADS)
     if jobs > 1 {
-        for _ in 0..files.len() { printer.waiting.push(.None) }
-        let shared = std.sync.Mutex.new(printer)
-        std.tasks.for_n_unordered(files.len(), jobs) { i =>
-            let result = try linter.lint_file(files[i])
-            shared.with { mut p => p.add(i, result) }
-        }
-        printer = shared.into_inner()
+        lint_in_parallel(linter, mut finder, jobs, mut printer)
     } else {
+        let files: Vec<Vec<u8>> = []
+        while finder.next() is .Some(file) { files.push(file) }
         for file in files { printer.show(try linter.lint_file(file)) }
     }
     if args.stdin { printer.show(try linter.lint_stdin()) }
@@ -317,6 +319,41 @@ priv fn lint_all(args: Args, move config: Config, encoding: Option<Encoding>) ->
         .Error => 1
         .Warning => if args.strict { 2 } else { 0 }
         .Clean => 0
+    }
+}
+
+/// Lints with several threads, which start while this one still looks for files. Shows the results in
+/// the order of the files.
+priv fn lint_in_parallel(linter: FileLinter, mut finder: Finder, jobs: u64, mut printer: Printer)
+    needs { std.os.Libc, std.tasks.Tasks } {
+    let files = std.sync.Channel.unbounded<(u64, Vec<u8>)>()
+    let results = std.sync.Channel.unbounded<(u64, std.Result<FileResult, FatalError>)>()
+    scope {
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let count: u64 = 0
+        while finder.next() is .Some(file) {
+            let _ = files.send((count, file))
+            printer.waiting.push(.None)
+            count += 1
+            if threads.len() < jobs { threads.push(fork { linter.work(files, results) }) }
+        }
+        files.close()
+        for _ in 0..count {
+            let (index, result) = results.recv() ?? break
+            printer.add(index, result)
+        }
+        for thread in move threads { thread.join_ok() }
+    }
+    files.release()
+    results.release()
+}
+
+/// Lints files until there are no more.
+priv fn FileLinter.work(l: FileLinter, files: std.sync.Channel<(u64, Vec<u8>)>,
+    results: std.sync.Channel<(u64, std.Result<FileResult, FatalError>)>) needs { std.os.Libc } {
+    while true {
+        let (index, file) = files.recv() ?? return
+        let _ = results.send((index, try l.lint_file(file)))
     }
 }
 

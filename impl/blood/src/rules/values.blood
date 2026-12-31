@@ -12,19 +12,19 @@ pub struct FloatValues {
 pub fn FloatValues.check(o: FloatValues, v: View, mut report: Report) {
     if !v.is_untagged_plain() { return }
     let scratch: Vec<u8> = []
-    let value = scalar_value(v.token, v.src, mut scratch)
-    let start = v.token.start
+    let value = scalar_value(v.token(), v.src, mut scratch)
+    let start = v.token().start
     if o.forbid_nan && is_not_a_number(value) {
-        report.add_at(start, with_value("forbidden not a number value ", value, ""))
+        report.add_about(start, "forbidden not a number value ", value, "")
     }
     if o.forbid_inf && is_infinite(strip_sign(value)) {
-        report.add_at(start, with_value("forbidden infinite value ", value, ""))
+        report.add_about(start, "forbidden infinite value ", value, "")
     }
     if o.forbid_scientific_notation && is_scientific(value) {
-        report.add_at(start, with_value("forbidden scientific notation ", value, ""))
+        report.add_about(start, "forbidden scientific notation ", value, "")
     }
     if o.require_numeral_before_decimal && lacks_numeral(value) {
-        report.add_at(start, with_value("forbidden decimal missing 0 prefix ", value, ""))
+        report.add_about(start, "forbidden decimal missing 0 prefix ", value, "")
     }
 }
 
@@ -69,7 +69,7 @@ pub struct OctalValues {
 pub fn OctalValues.check(o: OctalValues, v: View, mut report: Report) {
     if !v.is_untagged_plain() { return }
     let scratch: Vec<u8> = []
-    let value = scalar_value(v.token, v.src, mut scratch)
+    let value = scalar_value(v.token(), v.src, mut scratch)
     if value.len() < 2 || value[0] != '0' { return }
     let text = if value[1] == 'o' {
         if !o.forbid_explicit || value.len() == 2 || !is_all_octal(value[2..]) { return }
@@ -78,7 +78,8 @@ pub fn OctalValues.check(o: OctalValues, v: View, mut report: Report) {
         if !o.forbid_implicit || !is_all_octal(value[1..]) { return }
         "forbidden implicit octal value "
     }
-    report.add(v.token.start.line + 1, v.token.end.col + 1, with_value(text, value, ""))
+    let place = Mark { line: v.token().start.line, col: v.token().end.col }
+    report.add_about(place, text, value, "")
 }
 
 priv fn is_all_octal(digits: [u8]) -> bool { digits.all { b => b >= '0' && b <= '7' } }
@@ -88,6 +89,14 @@ pub const TRUTHY: [str; 18] = [
     "YES", "Yes", "yes", "NO", "No", "no", "ON", "On", "on", "OFF", "Off", "off", "TRUE", "True",
     "true", "FALSE", "False", "false",
 ]
+
+/// Whether one of them starts like this. Most values are ruled out by that.
+priv fn may_be_truthy(first: u8) -> bool {
+    match first {
+        'Y' | 'y' | 'N' | 'n' | 'O' | 'o' | 'T' | 't' | 'F' | 'f' => true
+        _ => false
+    }
+}
 
 pub struct Truthy {
     /// Sorted.
@@ -103,7 +112,7 @@ pub struct TruthyState {
 }
 
 pub fn TruthyState.check(mut s: TruthyState, o: Truthy, v: View, mut report: Report) {
-    let token = v.token
+    let token = v.token()
     if token.kind == .DocumentEnd {
         s = TruthyState {}
     } else if token.style == .YamlDirective {
@@ -114,19 +123,19 @@ pub fn TruthyState.check(mut s: TruthyState, o: Truthy, v: View, mut report: Rep
     let is_1_2 = s.fixed_is_1_2 ?? s.is_1_2
     s.fixed_is_1_2 = .Some(is_1_2)
 
-    let scratch: Vec<u8> = []
-    let value = scalar_value(token, v.src, mut scratch)
-    if value.len() > 5 { return }
+    // Text on several lines has spaces or line breaks, so it is never one of these words.
+    let value = v.src.bytes[token.start.at()..token.end.at()]
+    if value.len() < 2 || value.len() > 5 || !may_be_truthy(value[0]) { return }
     let first: u64 = if is_1_2 { 12 } else { 0 }
     if !TRUTHY[first..].any({ word => std.bytes.eq(word, value) }) { return }
     if o.allowed_values.any({ allowed => std.bytes.eq(allowed, value) }) { return }
-    let text = b"truthy value should be one of [".to_vec()
+    report.texts.push_str("truthy value should be one of [")
     for i in 0..o.allowed_values.len() {
-        if i > 0 { text.push_str(", ") }
-        text.push_bytes(o.allowed_values[i])
+        if i > 0 { report.texts.push_str(", ") }
+        report.texts.push_bytes(o.allowed_values[i])
     }
-    text.push(']')
-    report.add_at(token.start, text)
+    report.texts.push(']')
+    report.finish_at(token.start)
 }
 
 test "float formats" {

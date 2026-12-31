@@ -71,12 +71,6 @@ pub fn Wide.push_to(n: Wide, mut out: Vec<u8>) {
     out.push_bytes(low[1..])
 }
 
-pub fn Wide.to_text(n: Wide) -> str {
-    let out: Vec<u8> = []
-    n.push_to(mut out)
-    out.into_str_lossy()
-}
-
 /// An integer in a config. Python also takes `true` and `false` for one, and prints them as such.
 @derive(Copy)
 pub struct Int {
@@ -89,20 +83,29 @@ pub fn Int.of(n: i64) -> Int { Int { value: Wide.of(n) } }
 /// Whether it is -1, which means that there is no limit.
 pub fn Int.is_unset(n: Int) -> bool { n.value == Wide.of(-1) }
 
-pub fn Int.to_text(n: Int) -> str {
-    if !n.is_bool { return n.value.to_text() }
-    if n.value == Wide.of(0) { "False" } else { "True" }
+pub fn Int.push_to(n: Int, mut out: Vec<u8>) {
+    if !n.is_bool {
+        n.value.push_to(mut out)
+    } else {
+        out.push_str(if n.value == Wide.of(0) { "False" } else { "True" })
+    }
+}
+
+priv fn prints_as(n: Wide, text: str) -> bool {
+    let out: Vec<u8> = []
+    n.push_to(mut out)
+    std.bytes.eq(out, text)
 }
 
 test "wide numbers" {
     let n = Wide.of(9_223_372_036_854_775_807)
-    assert n.to_text() == "9223372036854775807"
-    assert n.add(n).to_text() == "18446744073709551614"
-    assert n.negate().sub(n).to_text() == "-18446744073709551614"
+    assert prints_as(n, "9223372036854775807")
+    assert prints_as(n.add(n), "18446744073709551614")
+    assert prints_as(n.negate().sub(n), "-18446744073709551614")
     assert n.sub(n) == Wide.of(0) && Wide.of(-1).add(Wide.of(1)) == Wide.of(0)
     assert Wide.of(-5) < Wide.of(-4) && Wide.of(-1) < Wide.of(0) && n < n.add(Wide.of(1))
-    assert Wide.of(-9_223_372_036_854_775_808).to_text() == "-9223372036854775808"
-    assert Wide.of(BASE).to_text() == "1000000000000000000"
+    assert prints_as(Wide.of(-9_223_372_036_854_775_808), "-9223372036854775808")
+    assert prints_as(Wide.of(BASE), "1000000000000000000")
 }
 
 test "wide products" {
@@ -110,13 +113,14 @@ test "wide products" {
     assert Wide.of(-7).times_plus(60, Wide.of(5)) == Wide.of(-415)
     let n = Wide.of(1)
     for _ in 0..35 { n = n.times_plus(10, Wide.of(0)) }
-    assert n.to_text() == "1${std.text.repeat("0", 35)}"
+    assert prints_as(n, "1${std.text.repeat("0", 35)}")
     for _ in 0..5 { n = n.times_plus(16, Wide.of(1)) }
     assert n == LIMIT && n.negate().times_plus(60, LIMIT) == LIMIT.negate()
 }
 
 test "integers print like Python's" {
-    assert Int { value: Wide.of(1), is_bool: true }.to_text() == "True"
-    assert Int { value: Wide.of(0), is_bool: true }.to_text() == "False"
-    assert Int.of(-1).to_text() == "-1" && Int.of(-1).is_unset()
+    let out: Vec<u8> = []
+    for value in [Wide.of(1), Wide.of(0)] { Int { value, is_bool: true }.push_to(mut out) }
+    Int.of(-1).push_to(mut out)
+    assert std.bytes.eq(out, b"TrueFalse-1") && Int.of(-1).is_unset()
 }

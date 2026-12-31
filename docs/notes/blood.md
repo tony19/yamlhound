@@ -32,6 +32,11 @@ Terminal detection was only checked with output that wasn't a terminal.
   blocks later changes to it, so pass the source text separately.
 - `blood lint` advises against `Copy` structs over 64 bytes. Advice doesn't make it fail.
 - `blood test` caches results. Tests whose code didn't change aren't run again.
+- Array lengths have to be numbers, not constants. `lint.blood` has two tables with one entry for each `Kind`.
+- `blood build` leaves out files that end in `_tests.blood`, but still resolves names in tests elsewhere. So such tests
+  can't use helpers from those files, although `blood check` and `blood test` accept it.
+- `std.bytes.find_byte` and its relatives trap if the start is after the end.
+- `blood profile` prints only the top functions. `--folded FILE` writes all of them.
 - Compiler and library limits are in [BLOOD_NOTES.md](../../BLOOD_NOTES.md).
 
 ## The program
@@ -42,8 +47,12 @@ It follows [the design](design.md), in `impl/blood/src`. What is different from 
 - **Regular expressions.** Characters that a pattern treats the same become one symbol, in the pattern and in the text.
   The engine then only sees a small alphabet, and its own idea of `\w`, `\s` and `$` doesn't matter.
 - **Large numbers.** Blood has no 128-bit integers. `Wide` holds two 64-bit parts, and stops at 4·10^36.
-- **`-j`.** Whichever thread finishes the next file in order also prints it, and those that waited for it. There is no
-  separate thread for printing. `std.tasks` runs at most 64 jobs at once.
+- **`-j`.** The jobs are `fork`s of `std.tasks`, with a `std.sync.Channel` for the files and one for the results.
+  `std.tasks` runs at most two more at once than there are CPUs, and the others wait. So `-j` never helps beyond that.
+- **Speed.** Searches use `std.bytes`, which has vector code. A set of bytes for them is a `ByteSet`: two tables, for the
+  low and the high half of a byte. The tests compare each with a plain list. Results and ideas are in
+  [performance.md](performance.md#speed-round-of-the-blood-port).
+- **In-process benchmark.** `src/inprocess/main.blood`, with `src/bench.blood` to reach into the program.
 - **Home folder.** It comes only from `HOME`. Rust and Python also look in the user database if `HOME` isn't set, which
   Blood's library can't do. Without `HOME`:
   - There is no user config, unless `XDG_CONFIG_HOME` or `YAMLLINT_CONFIG_FILE` gives a path without `~`.

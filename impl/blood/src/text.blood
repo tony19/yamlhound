@@ -67,9 +67,32 @@ pub fn push_char(mut out: Vec<u8>, c: u32) {
 
 /// Length in code points.
 pub fn char_count(text: [u8]) -> u64 {
-    let count: u64 = 0
-    for b in text { if !is_continuation(b) { count += 1 } }
-    count
+    let len = text.len()
+    let at = if len < 16 { 0 } else { std.bytes.find_non_ascii(text, 0, len) }
+    let continued: u64 = 0
+    while len - at >= 8 {
+        // Eight bytes at once: the highest bit is set, and the next one isn't.
+        let bytes = std.bytes.load_u64_le(text, at)
+        continued += (bytes & ~(bytes << 1) & 0x8080_8080_8080_8080).popcount()
+        at += 8
+    }
+    for i in at..len { if is_continuation(text[i]) { continued += 1 } }
+    len - continued
+}
+
+/// How many spaces there are at `at`.
+@inline
+pub fn count_spaces(text: [u8], at: u64) -> u64 {
+    if at >= text.len() || text[at] != ' ' { return 0 }
+    let end = at + 1
+    while text.len() - end >= 8 {
+        // Eight bytes at once: what isn't a space leaves a bit.
+        let others = std.bytes.load_u64_le(text, end) ^ 0x2020_2020_2020_2020
+        if others != 0 { return end + others.trailing_zeros() / 8 - at }
+        end += 8
+    }
+    while end < text.len() && text[end] == ' ' { end += 1 }
+    end - at
 }
 
 /// Byte offset of the code point number `n`, or the length if there are fewer.
@@ -276,6 +299,31 @@ pub fn to_os(text: [u8]) -> Option<Vec<u8>> {
     .Some(out)
 }
 
+/// A set of bytes for fast searches: a byte is in it if `low` and `high` have a bit in common, for its
+/// two halves.
+@derive(Copy)
+pub struct ByteSet {
+    low: [u8; 16]
+    high: [u8; 16]
+}
+
+/// The bytes that `first_forbidden` has to look at.
+const MAYBE_FORBIDDEN: ByteSet = ByteSet {
+    low: [5, 5, 7, 5, 5, 5, 5, 5, 5, 4, 4, 5, 5, 12, 5, 29]
+    high: [1, 4, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 2, 0, 8, 0]
+}
+
+@inline
+pub fn ByteSet.has(set: ByteSet, b: u8) -> bool {
+    set.low[(b & 15).to_u64()] & set.high[(b >> 4).to_u64()] != 0
+}
+
+/// The first byte from `at` on that is in the set, or the length.
+@inline(always)
+pub fn find_any(text: [u8], at: u64, set: ByteSet) -> u64 {
+    std.bytes.find_stop_nibble(text, at, text.len(), set.low, set.high)
+}
+
 /// Whether DEL or one of U+0080 to U+009F except U+0085 is at `at`: fixed mode allows those in
 /// quotes (F14).
 pub fn is_quoted_only(text: [u8], at: u64) -> bool {
@@ -284,8 +332,11 @@ pub fn is_quoted_only(text: [u8], at: u64) -> bool {
 }
 
 pub fn has_quoted_only(text: [u8]) -> bool {
-    for i in 0..text.len() {
-        if (text[i] == 0x7f || text[i] == 0xc2) && is_quoted_only(text, i) { return true }
+    let at: u64 = 0
+    while at < text.len() {
+        at = std.bytes.find_byte2(text, at, text.len(), 0x7f, 0xc2)
+        if at < text.len() && is_quoted_only(text, at) { return true }
+        at += 1
     }
     false
 }
@@ -293,18 +344,38 @@ pub fn has_quoted_only(text: [u8]) -> bool {
 /// Position of the first character that YAML forbids. With `fixed`, the ones that are allowed in
 /// quotes only (F14) are let through.
 pub fn first_forbidden(text: [u8], fixed: bool) -> Option<u64> {
-    for at in 0..text.len() {
+    let at = find_any(text, 0, MAYBE_FORBIDDEN)
+    while at < text.len() {
         let b = text[at]
-        if b >= ' ' && b < 0x7f { continue }
         let next: u8 = if at + 1 < text.len() { text[at + 1] } else { 0 }
         let is_bad = match b {
-            '\t' | '\n' | '\r' => false
             0x7f | 0xc2 => !fixed && is_quoted_only(text, at)
             0xed => next >= 0xa0
             0xef => next == 0xbf && at + 2 < text.len() && text[at + 2] >= 0xbe
-            _ => b < ' '
+            _ => true
         }
         if is_bad { return .Some(at) }
+        at = find_any(text, at + 1, MAYBE_FORBIDDEN)
     }
     .None
+}
+
+test "counting characters" {
+    let text = b"a\xc3\xa9\xf0\x9f\x98\x80\x00\xe2\x80\xa8bcdefghijklmn\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9"
+    for start in 0..text.len() {
+        let count: u64 = 0
+        for end in start..text.len() {
+            assert char_count(text[start..end]) == count
+            if !is_continuation(text[end]) { count += 1 }
+        }
+    }
+}
+
+test "counting spaces" {
+    for count in 0..20 {
+        for more in 0..12 {
+            let text = "${std.text.repeat(" ", count)}${std.text.repeat("\t", more)}"
+            assert count_spaces(text, 0) == count
+        }
+    }
 }

@@ -9,18 +9,12 @@ priv struct Scanned {
 priv fn scan_all(text: str, compat: bool) -> Scanned {
     let bytes = std.bytes.of_str(text)
     bytes.push(0)
-    let s = Scanner.new(Source.new(bytes, compat))
+    let scanned = scan(Source.new(bytes, compat))
     let tokens: Vec<str> = []
-    while true {
-        let found = s.token(tokens.len()) catch { first => {
-            let again = (try s.token(tokens.len())).err() ?? SyntaxError.new(Mark {}, "none")
-            assert again.problem == first.problem && again.line == first.line && again.col == first.col
-            return Scanned { tokens, failed: true }
-        } }
-        let .Some(t) = found else { break }
+    for t in scanned.tokens {
         tokens.push("${t.kind.name()} ${t.start.line}:${t.start.col}-${t.end.line}:${t.end.col}")
     }
-    Scanned { tokens, failed: false }
+    Scanned { tokens, failed: scanned.error.is_some() }
 }
 
 test "positions count characters" {

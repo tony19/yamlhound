@@ -65,3 +65,34 @@ test "forbidden characters" {
 test "character offsets" {
     assert char_offset("aéb", 2) == 3 && char_offset("aéb", 3) == 4 && char_offset("aéb", 9) == 4
 }
+
+/// Whether the set has exactly these bytes.
+priv fn is_set(set: ByteSet, bytes: [u8]) -> bool {
+    for b in 0..256 {
+        let is_found = find_any([b.to_u8()], 0, set) == 0
+        if is_found != bytes.any({ x => x == b.to_u8() }) { return false }
+    }
+    true
+}
+
+test "byte sets" {
+    let forbidden: Vec<u8> = [0x7f, 0xc2, 0xed, 0xef]
+    for b in 0..32 { if b != '\t' && b != '\n' && b != '\r' { forbidden.push(b.to_u8()) } }
+    assert is_set(MAYBE_FORBIDDEN, forbidden)
+}
+
+/// Whether the set has these bytes, NUL and all that aren't ASCII.
+priv fn is_stops(set: ByteSet, stops: [u8]) -> bool {
+    let bytes = stops.to_vec()
+    bytes.push(0)
+    for b in 128..256 { bytes.push(b.to_u8()) }
+    is_set(set, bytes)
+}
+
+test "stops" {
+    assert is_stops(LINE_ENDS, b"\r\n")
+    assert is_stops(SINGLE_QUOTED_STOPS, b"\r\n'")
+    assert is_stops(DOUBLE_QUOTED_STOPS, b"\r\n\"\\")
+    assert is_stops(PLAIN_STOPS, b"\r\n \t:#")
+    assert is_stops(FLOW_PLAIN_STOPS, b"\r\n \t:#,[]{}?")
+}

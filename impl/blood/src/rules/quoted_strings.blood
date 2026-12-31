@@ -32,14 +32,14 @@ pub struct QuotedStringsState {
 
 pub fn QuotedStringsState.check(mut s: QuotedStringsState, o: QuotedStrings, v: View,
     mut report: Report) {
-    let token = v.token
+    let token = v.token()
     match token.kind {
         .FlowMappingStart | .FlowSequenceStart => s.flow_level += 1
         .FlowMappingEnd | .FlowSequenceEnd => s.flow_level -= 1
         _ => {}
     }
     if token.kind != .Scalar || token.style.is_block() { return }
-    let .Some(prev) = v.prev else { return }
+    let .Some(prev) = v.prev() else { return }
     match prev.kind {
         .BlockEntry | .FlowEntry | .FlowSequenceStart | .Value => {}
         .Tag => if std.bytes.eq(prev.tag_handle(v.src.bytes), b"!!") { return }
@@ -54,19 +54,27 @@ pub fn QuotedStringsState.check(mut s: QuotedStringsState, o: QuotedStrings, v: 
 
     let is_redundant = is_quoted && is_string && o.required == .OnlyWhenNeeded
         && !value.is_empty() && !s.needs_quotes(v, value)
-    let node = if prev.kind == .Key { "key" } else { "value" }
-    let quotes = o.quote_type.name()
     if is_redundant {
         if !matches_any(o.extra_required, value) && !matches_any(o.extra_allowed, value) {
-            report.add_at(token.start, "string ${node} is redundantly quoted with ${quotes} quotes")
+            report_quotes(o, v, " is redundantly quoted with ", mut report)
         }
     } else if !is_quoted && o.required != .Yes {
         if matches_any(o.extra_required, value) {
-            report.add_at(token.start, "string ${node} is not quoted")
+            report.texts.push_str(if prev.kind == .Key { "string key" } else { "string value" })
+            report.texts.push_str(" is not quoted")
+            report.finish_at(token.start)
         }
     } else if !is_quoted || !s.has_right_quotes(o, token.style, value) {
-        report.add_at(token.start, "string ${node} is not quoted with ${quotes} quotes")
+        report_quotes(o, v, " is not quoted with ", mut report)
     }
+}
+
+priv fn report_quotes(o: QuotedStrings, v: View, problem: str, mut report: Report) {
+    report.texts.push_str(if v.prev_kind() == .Key { "string key" } else { "string value" })
+    report.texts.push_str(problem)
+    report.texts.push_str(o.quote_type.name())
+    report.texts.push_str(" quotes")
+    report.finish_at(v.token().start)
 }
 
 priv fn matches_any(patterns: [Pattern], value: [u8]) -> bool {
@@ -93,7 +101,7 @@ priv fn QuotedStringsState.needs_quotes(s: QuotedStringsState, v: View, value: [
     if !v.src.compat && has_special_space(value) { return true }
     if s.flow_level > 0 && value.any({ b => is_flow_character(b) }) { return true }
     // Special characters are assumed to come from an escape.
-    if v.token.style == .Double {
+    if v.token().style == .Double {
         if first_forbidden(value, false).is_some() || has_escaped_line_break(v) { return true }
     }
     !is_plain(value, v.src.compat)
@@ -123,7 +131,7 @@ priv fn has_special_space(value: [u8]) -> bool {
 }
 
 priv fn has_escaped_line_break(v: View) -> bool {
-    let token = v.token
+    let token = v.token()
     if token.start.line == token.end.line { return false }
     let end = token.end.at() - 1
     let at = token.start.at() + 1
@@ -142,16 +150,12 @@ priv fn is_plain(value: [u8], compat: bool) -> bool {
     let bytes = b"key: ".to_vec()
     bytes.push_bytes(value)
     bytes.push(0)
-    let scanner = Scanner.new(Source.new(bytes, compat))
+    let scanned = scan(Source.new(bytes, compat))
     // Before the value: stream start, mapping start, key, scalar, colon.
-    for index in 0..5 {
-        let _ = scanner.token(index) ?? return false
-    }
-    let first = scanner.token(5) ?? return false
-    let second = scanner.token(6) ?? return false
-    let .Some(scalar) = first else { return false }
-    let .Some(after) = second else { return false }
+    if scanned.tokens.len() < 7 { return false }
+    let scalar = scanned.tokens[5]
+    let after = scanned.tokens[6]
     if !scalar.is_plain_scalar() || after.kind != .BlockEnd { return false }
     let scratch: Vec<u8> = []
-    std.bytes.eq(scalar_value(scalar, scanner.src, mut scratch), value)
+    std.bytes.eq(scalar_value(scalar, scanned.src, mut scratch), value)
 }

@@ -156,9 +156,10 @@ pub fn load_values(bytes: [u8], mut values: Values) -> u64 fails { LoadError } {
     if first_forbidden(src.text(), false) is .Some(at) {
         fail LoadError.Forbidden(char_at(bytes, at).code)
     }
-    check_nesting(src, values.hash_key)?
+    let scanned = scan(src)
+    check_nesting(scanned, values.hash_key)?
     let composer = Composer {
-        parser: Parser.new(src, values.hash_key)
+        parser: Parser.new(scanned, values.hash_key)
         src
         anchors: std.SecureMap.with_key<Vec<u8>, u64>(values.hash_key)
     }
@@ -168,8 +169,8 @@ pub fn load_values(bytes: [u8], mut values: Values) -> u64 fails { LoadError } {
 }
 
 /// Syntax errors that come first are left for later.
-priv fn check_nesting(src: Source, hash_key: std.crypto.SipKey) fails { LoadError } {
-    let parser = Parser.new(src, hash_key)
+priv fn check_nesting(scanned: Scan, hash_key: std.crypto.SipKey) fails { LoadError } {
+    let parser = Parser.new(scanned, hash_key)
     let depth: u64 = 0
     while (parser.next_event() ?? return) is .Some(event) {
         match event.kind {

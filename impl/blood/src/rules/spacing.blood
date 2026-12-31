@@ -8,14 +8,14 @@ pub struct Colons {
 }
 
 pub fn Colons.check(o: Colons, v: View, mut report: Report) {
-    if v.token.kind == .Key && v.is_explicit_key() {
+    if v.token().kind == .Key && v.is_explicit_key() {
         let after = Limit.at_most(o.max_after, "too many spaces after question mark")
         check_spaces_after(v, after, mut report)
     }
-    if v.token.kind != .Value { return }
+    if v.token().kind != .Value { return }
     // `*alias :` needs its space.
-    let follows_alias = v.prev is .Some(prev) && prev.kind == .Alias
-        && distance(v.src, prev.end.at(), v.token.start.at()) == 1
+    let follows_alias = v.prev() is .Some(prev) && prev.kind == .Alias
+        && distance(v.src, prev.end.at(), v.token().start.at()) == 1
     if follows_alias { return }
     let before = Limit.at_most(o.max_before, "too many spaces before colon")
     check_spaces_before(v, before, mut report)
@@ -30,10 +30,10 @@ pub struct Commas {
 }
 
 pub fn Commas.check(o: Commas, v: View, mut report: Report) {
-    if v.token.kind != .FlowEntry { return }
-    let start = v.token.start
+    if v.token().kind != .FlowEntry { return }
+    let start = v.token().start
     let too_many = "too many spaces before comma"
-    let is_on_next_line = v.prev is .Some(prev) && prev.end.line < start.line
+    let is_on_next_line = v.prev() is .Some(prev) && prev.end.line < start.line
     if is_on_next_line && !o.max_before.is_unset() {
         report.add(start.line + 1, std.num.max(start.col, 1), too_many)
     } else {
@@ -52,7 +52,7 @@ pub fn Commas.check(o: Commas, v: View, mut report: Report) {
 pub struct Hyphens { max_after: Int }
 
 pub fn Hyphens.check(o: Hyphens, v: View, mut report: Report) {
-    if v.token.kind != .BlockEntry { return }
+    if v.token().kind != .BlockEntry { return }
     check_spaces_after(v, Limit.at_most(o.max_after, "too many spaces after hyphen"), mut report)
 }
 
@@ -105,14 +105,14 @@ pub fn brackets() -> BracketType {
 
 pub fn Brackets.check(o: Brackets, of: BracketType, v: View, mut report: Report) {
     let limit = Limit { min: o.min, max: o.max, too_few: of.too_few, too_many: of.too_many }
-    if v.token.kind == of.end && v.prev_kind() != of.start {
+    if v.token().kind == of.end && v.prev_kind() != of.start {
         check_spaces_before(v, limit, mut report)
     }
-    if v.token.kind != of.start { return }
+    if v.token().kind != of.start { return }
 
     let is_empty = v.next_kind() == of.end
     if o.forbid == .Yes || o.forbid == .NonEmpty && !is_empty {
-        report.add(v.token.start.line + 1, v.token.end.col + 1, of.forbidden)
+        report.add(v.token().start.line + 1, v.token().end.col + 1, of.forbidden)
     } else if is_empty {
         let empty_limit = Limit {
             min: if o.min_empty.is_unset() { o.min } else { o.min_empty }

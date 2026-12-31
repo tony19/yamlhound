@@ -107,14 +107,14 @@ pub fn Composer.single_document(mut c: Composer) -> Option<u64> fails { LoadErro
 /// The nesting is limited, so this can call itself.
 priv fn Composer.node(mut c: Composer, event: Event) -> u64 fails { LoadError } {
     if event.kind == .Alias {
-        let name = if event.token is .Some(token) { token.name(c.src.bytes) } else { c.src.bytes[..0] }
+        let name = if event.token > 0 { c.parser.token(event.token).name(c.src.bytes) } else { c.src.bytes[..0] }
         let .Some(i) = c.anchors.index_of_slice_opt(name) else {
             fail problem_about(event.start, "found undefined alias ", name)
         }
         return c.anchors.values_view()[i]
     }
-    if event.anchor is .Some(anchor) {
-        if c.anchors.index_of_slice_opt(anchor.name(c.src.bytes)).is_some() {
+    if event.anchor > 0 {
+        if c.anchors.index_of_slice_opt(c.parser.token(event.anchor).name(c.src.bytes)).is_some() {
             fail problem_at(event.start, "second occurrence")
         }
     }
@@ -122,7 +122,7 @@ priv fn Composer.node(mut c: Composer, event: Event) -> u64 fails { LoadError } 
     let id = c.nodes.len()
     let (tag, content) = c.tag_and_content(event)
     c.nodes.push(ConfigNode { tag, content, start: event.start })
-    if event.anchor is .Some(anchor) { c.anchors.insert(anchor.name(c.src.bytes).to_vec(), id) }
+    if event.anchor > 0 { c.anchors.insert(c.parser.token(event.anchor).name(c.src.bytes).to_vec(), id) }
 
     if event.kind == .SequenceStart {
         let items: Vec<u64> = []
@@ -149,8 +149,8 @@ priv fn Composer.node(mut c: Composer, event: Event) -> u64 fails { LoadError } 
 /// Collections are empty at first.
 priv fn Composer.tag_and_content(c: Composer, event: Event) -> (NodeTag, Content) {
     let explicit: Option<NodeTag> = .None
-    if event.tag is .Some(tag) {
-        let text = unescape_uri(c.parser.full_tag(tag))
+    if event.tag > 0 {
+        let text = unescape_uri(c.parser.full_tag(c.parser.token(event.tag)))
         if !std.bytes.eq(text, b"!") { explicit = .Some(NodeTag.from_text(text)) }
     }
     if event.kind == .SequenceStart { return (explicit ?? .Seq, .Sequence([])) }
@@ -159,10 +159,11 @@ priv fn Composer.tag_and_content(c: Composer, event: Event) -> (NodeTag, Content
     let scratch: Vec<u8> = []
     let is_plain = true
     let value: Vec<u8> = []
-    if event.token is .Some(token) {
+    if event.token > 0 {
+        let token = c.parser.token(event.token)
         is_plain = token.is_plain_scalar()
         value.push_bytes(scalar_value(token, c.src, mut scratch))
     }
-    let implicit: Implicit = if is_plain || event.tag.is_some() { resolve(value) } else { .Str }
+    let implicit: Implicit = if is_plain || event.tag > 0 { resolve(value) } else { .Str }
     (explicit ?? .Implicit(implicit), .Scalar(value))
 }

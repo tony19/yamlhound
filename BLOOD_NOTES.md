@@ -98,6 +98,8 @@ fn first(mut s: Scanner) -> u8 {
 
 Workaround: pass `src` to the function next to the scanner.
 
-## `std.tasks` runs at most 64 jobs at once
+## `std.tasks` runs about one job for each CPU at once
 
-A larger `-j` counts as 64. The output is the same.
+Measured with files that are pipes: two more than there are CPUs, 20 on the Mac with 18. Other `fork`s wait until one of
+them ends, even if all of them only wait for a pipe. `BLOOD_THREADS` changes the number, but a program can't.
+A larger `-j` therefore has no effect. The output is the same.

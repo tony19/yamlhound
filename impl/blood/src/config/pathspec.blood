@@ -36,6 +36,9 @@ enum Op {
 
 struct PathPattern {
     ops: Vec<Op>
+    /// Text that is in every path that matches. Most paths don't have it, and looking for it is much
+    /// faster than running the program.
+    literal: Vec<u8>
     include: bool
 }
 
@@ -62,12 +65,16 @@ pub fn PathSpec.matches(spec: PathSpec, path: [u8]) -> bool {
     } else {
         0
     }
-    let chars = code_points(path[start..])
+    let chars: Option<Vec<u32>> = .None
     let in_directory: Option<bool> = .None
     let i = spec.patterns.len()
     while i > 0 {
         i -= 1
-        match spec.patterns[i].find(chars) {
+        let literal = spec.patterns[i].literal.view_of()
+        if std.bytes.find(path, 0, path.len(), literal) == path.len() && !literal.is_empty() { continue }
+        if chars.is_none() { chars = .Some(code_points(path[start..])) }
+        let found: Option<bool> = if chars is .Some(all) { spec.patterns[i].find(all) } else { .None }
+        match found {
             .Some(false) => return spec.patterns[i].include
             .Some(true) => in_directory = .Some(in_directory ?? spec.patterns[i].include)
             .None => {}
@@ -107,14 +114,15 @@ priv fn compile_path(text: [u8]) -> PathPattern fails { Unusable } {
     let begins = is_any(segments[0])
     let has_star = begins && count > 1 && std.bytes.eq(segments[1], b"*")
     let ops: Vec<Op> = []
+    let literal: Vec<u8> = []
     if begins && (count == 1 && !is_directory || count == 2 && has_star) {
         push_anywhere(mut ops, '\n', false, false)
     } else if begins && (count == 1 || count == 3 && has_star && is_any(segments[2])) {
         push_anywhere(mut ops, '/', true, is_directory)
     } else {
-        push_path(mut ops, segments, is_directory)?
+        push_path(mut ops, mut literal, segments, is_directory)?
     }
-    PathPattern { ops, include }
+    PathPattern { ops, literal, include }
 }
 
 priv fn is_any(segment: [u8]) -> bool { std.bytes.eq(segment, b"**") }
@@ -137,7 +145,7 @@ priv fn push_others(mut ops: Vec<Op>, c: u32, at_least_one: bool) {
     ops.push(.Either(start, start))
 }
 
-priv fn push_path(mut ops: Vec<Op>, segments: [Vec<u8>], is_directory: bool)
+priv fn push_path(mut ops: Vec<Op>, mut literal: Vec<u8>, segments: [Vec<u8>], is_directory: bool)
     fails { Unusable } {
     let last = segments.len() - 1
     let need_slash = false
@@ -162,7 +170,7 @@ priv fn push_path(mut ops: Vec<Op>, segments: [Vec<u8>], is_directory: bool)
         if need_slash { ops.push(only('/')) }
         if std.bytes.eq(segments[i], b"*") {
             push_others(mut ops, '/', true)
-        } else if !push_segment(mut ops, segments[i])? {
+        } else if !push_segment(mut ops, mut literal, segments[i])? {
             is_valid = false
         }
         if i == last {
@@ -179,18 +187,23 @@ priv fn push_path(mut ops: Vec<Op>, segments: [Vec<u8>], is_directory: bool)
     if !is_valid { fail Unusable.Invalid }
 }
 
-/// Returns whether all ranges in it are in order.
-priv fn push_segment(mut ops: Vec<Op>, segment: [u8]) -> bool fails { Unusable } {
+/// Returns whether all ranges in it are in order. `literal` becomes its longest part without wildcards,
+/// if that is longer.
+priv fn push_segment(mut ops: Vec<Op>, mut literal: Vec<u8>, segment: [u8]) -> bool
+    fails { Unusable } {
+    let part: Vec<u8> = []
     let text = code_points(segment)
     let is_valid = true
     let at: u64 = 0
     while at < text.len() {
         let c = text[at]
         at += 1
+        if c == '*' || c == '?' || c == '[' { keep_longest(mut literal, mut part) }
         match c {
             '\\' => {
                 if at == text.len() { fail Unusable.Invalid }
                 ops.push(only(text[at]))
+                push_char(mut part, text[at])
                 at += 1
             }
             '*' => push_others(mut ops, '/', false)
@@ -207,10 +220,19 @@ priv fn push_segment(mut ops: Vec<Op>, segment: [u8]) -> bool fails { Unusable }
                 ops.push(.Char(!negated, ranges))
                 at = end + 1
             }
-            _ => ops.push(only(c))
+            _ => {
+                ops.push(only(c))
+                push_char(mut part, c)
+            }
         }
     }
+    keep_longest(mut literal, mut part)
     is_valid
+}
+
+priv fn keep_longest(mut literal: Vec<u8>, mut part: Vec<u8>) {
+    if part.len() > literal.len() { literal = part.clone() }
+    part.clear()
 }
 
 /// The inside of a `[...]`.
@@ -314,4 +336,13 @@ test "invalid path patterns" {
 
 test "path patterns with many stars" {
     assert !path_matches(std.text.repeat("*a", 50), "${std.text.repeat("a", 200)}b")
+}
+
+test "literals of path patterns" {
+    for (line, literal) in [
+        ("*.yaml", ".yaml"), ("a/bcd/**/ef?", "bcd"), (r"a\*b[cde]f", "a*b"), ("**", ""), ("*/?", ""),
+    ] {
+        let pattern = compile_path(std.bytes.of_str(line)) ?? { assert false; return }
+        assert std.bytes.eq(pattern.literal, std.bytes.of_str(literal))
+    }
 }

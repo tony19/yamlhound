@@ -1,0 +1,46 @@
+/// For inprocess/main.blood. The program doesn't use it.
+namespace yamlhound
+
+struct Preloaded {
+    name: Vec<u8>
+    data: Vec<u8>
+}
+
+/// Files in memory, and how to lint them.
+pub struct Bench {
+    priv linter: FileLinter
+    priv files: Vec<Preloaded>
+}
+
+/// Takes the options of the program, but always prints as `-f parsable`. `None` if anything is wrong
+/// with them or with the files.
+pub fn Bench.load(words: [Vec<u8>]) -> Option<Bench>
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.FsSys } {
+    let args = parse_args(words) ?? return .None
+    let (config, _) = load_config(args) ?? return .None
+    config.compat = args.compat ?? config.compat
+    let files: Vec<Preloaded> = []
+    let finder = Finder { items: args.files, config }
+    while finder.next() is .Some(path) {
+        files.push(Preloaded { name: from_os(path), data: read_file(path) ?? return .None })
+    }
+    let linter = FileLinter { config, encoding: .None, format: .Parsable, no_warnings: false }
+    .Some(Bench { linter, files })
+}
+
+pub fn Bench.file_count(b: Bench) -> u64 { b.files.len() }
+
+pub fn Bench.byte_count(b: Bench) -> u64 {
+    let count: u64 = 0
+    for file in b.files { count += file.data.len() }
+    count
+}
+
+/// Lints every file once. Returns the length of the output.
+pub fn Bench.lint_all(b: Bench) -> u64 {
+    let length: u64 = 0
+    for file in b.files {
+        length += b.linter.lint(file.data.clone(), file.name, file.name).text.len()
+    }
+    length
+}

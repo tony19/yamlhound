@@ -6,7 +6,8 @@ pub const TEST_KEY: [u8; 16] = [7; 16]
 priv fn syntax_check(text: str, compat: bool) -> str {
     let bytes = std.bytes.of_str(text)
     bytes.push(0)
-    let p = Parser.new(Source.new(bytes, compat), std.crypto.SipKey.from_bytes(TEST_KEY))
+    let scanned = scan(Source.new(bytes, compat))
+    let p = Parser.new(scanned, std.crypto.SipKey.from_bytes(TEST_KEY))
     let .Some(e) = p.check() else { return "" }
     "${e.line + 1}:${e.col + 1} ${e.problem}"
 }

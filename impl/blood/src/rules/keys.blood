@@ -6,7 +6,7 @@ priv enum Step { OpenMapping, OpenSequence, Close, Key, Nothing }
 
 /// What a token does to the stack of open collections.
 priv fn step(v: View) -> Step {
-    match v.token.kind {
+    match v.token().kind {
         .BlockMappingStart | .FlowMappingStart => .OpenMapping
         .BlockSequenceStart | .FlowSequenceStart => .OpenSequence
         .BlockEnd | .FlowMappingEnd | .FlowSequenceEnd => .Close
@@ -18,20 +18,39 @@ priv fn step(v: View) -> Step {
 @derive(Copy)
 pub struct KeyDuplicates { forbid_duplicated_merge_keys: bool }
 
+/// Mappings with more keys than this get a hash table.
+const MAX_LISTED: u64 = 16
+
+@derive(Copy)
 struct Collection {
     is_mapping: bool
-    /// The keys so far.
-    keys: std.SecureMap<Vec<u8>, ()>
+    /// All its keys are in the last table, because there are too many to go through the list each time.
+    has_table: bool = false
+    /// Where its keys start in `keys`, and what was decoded for them in `decoded`.
+    first_key: u64
+    first_decoded: u64
+}
+
+/// The place of a key in the source, or in `decoded` if its value isn't in the source as it is.
+@derive(Copy)
+struct ListedKey {
+    is_decoded: bool
+    start: u64
+    end: u64
 }
 
 pub struct KeyDuplicatesState {
     /// The open collections.
-    priv stack: Vec<Collection>
+    priv stack: Vec<Collection> = []
+    /// The different keys so far of all open mappings without a table, those of the innermost last.
+    priv keys: Vec<ListedKey> = []
+    priv decoded: Vec<u8> = []
+    priv tables: Vec<std.SecureMap<Vec<u8>, ()>> = []
     priv hash_key: std.crypto.SipKey
 }
 
 pub fn KeyDuplicatesState.new(hash_key: std.crypto.SipKey) -> KeyDuplicatesState {
-    KeyDuplicatesState { stack: [], hash_key }
+    KeyDuplicatesState { hash_key }
 }
 
 pub fn KeyDuplicatesState.check(mut s: KeyDuplicatesState, o: KeyDuplicates, v: View,
@@ -39,30 +58,74 @@ pub fn KeyDuplicatesState.check(mut s: KeyDuplicatesState, o: KeyDuplicates, v: 
     match step(v) {
         .OpenMapping => s.open(true)
         .OpenSequence => s.open(false)
-        .Close => { let _ = s.stack.try_pop() }
+        .Close => s.close()
         .Key => s.check_key(o, v, mut report)
         .Nothing => {}
     }
 }
 
 priv fn KeyDuplicatesState.open(mut s: KeyDuplicatesState, is_mapping: bool) {
-    let keys = std.SecureMap.with_key<Vec<u8>, ()>(s.hash_key)
-    s.stack.push(Collection { is_mapping, keys })
+    let collection = Collection {
+        is_mapping, first_key: s.keys.len(), first_decoded: s.decoded.len()
+    }
+    s.stack.push(collection)
+}
+
+priv fn KeyDuplicatesState.close(mut s: KeyDuplicatesState) {
+    let .Some(closed) = s.stack.try_pop() else { return }
+    s.keys.truncate(closed.first_key)
+    s.decoded.truncate(closed.first_decoded)
+    if closed.has_table { let _ = s.tables.try_pop() }
 }
 
 priv fn KeyDuplicatesState.check_key(mut s: KeyDuplicatesState, o: KeyDuplicates, v: View,
     mut report: Report) {
-    let .Some(token) = v.next else { return }
-    if s.stack.is_empty() { return }
-    let last = s.stack.len() - 1
-    if !s.stack[last].is_mapping { return }
+    let .Some(token) = v.next() else { return }
+    if s.stack.is_empty() || !s.stack[s.stack.len() - 1].is_mapping { return }
     let scratch: Vec<u8> = []
     let key = scalar_value(token, v.src, mut scratch)
-    if s.stack[last].keys.index_of_slice_opt(key).is_none() {
-        s.stack[last].keys.insert(key.to_vec(), ())
-    } else if o.forbid_duplicated_merge_keys || !std.bytes.eq(key, b"<<") {
-        report.add_at(token.start, with_value("duplication of key ", key, " in mapping"))
+    if !s.has_or_add(v.src.bytes, token, key) { return }
+    if o.forbid_duplicated_merge_keys || !std.bytes.eq(key, b"<<") {
+        report.add_about(token.start, "duplication of key ", key, " in mapping")
     }
+}
+
+/// Adds a key to the innermost mapping. Returns whether it was there already.
+priv fn KeyDuplicatesState.has_or_add(mut s: KeyDuplicatesState, src: [u8], token: Token, key: [u8])
+    -> bool {
+    let last = s.stack.len() - 1
+    if s.stack[last].has_table {
+        let table = s.tables.len() - 1
+        if s.tables[table].index_of_slice_opt(key).is_some() { return true }
+        s.tables[table].insert(key.to_vec(), ())
+        return false
+    }
+    let first = s.stack[last].first_key
+    for i in first..s.keys.len() {
+        if std.bytes.eq(s.listed(s.keys[i], src), key) { return true }
+    }
+    if s.keys.len() - first == MAX_LISTED {
+        let table = std.SecureMap.with_key<Vec<u8>, ()>(s.hash_key)
+        for i in first..s.keys.len() { table.insert(s.listed(s.keys[i], src).to_vec(), ()) }
+        table.insert(key.to_vec(), ())
+        s.tables.push(table)
+        s.keys.truncate(first)
+        s.stack[last].has_table = true
+    } else if token.verbatim {
+        let start = token.start.at() + if token.style.is_quoted() { 1 } else { 0 }
+        s.keys.push(ListedKey { is_decoded: false, start, end: start + key.len() })
+    } else {
+        let start = s.decoded.len()
+        s.decoded.push_bytes(key)
+        s.keys.push(ListedKey { is_decoded: true, start, end: s.decoded.len() })
+    }
+    false
+}
+
+@inline
+priv fn KeyDuplicatesState.listed(s: KeyDuplicatesState, key: ListedKey, src: [u8]) -> [u8]
+    from { s, src } {
+    if key.is_decoded { s.decoded[key.start..key.end] } else { src[key.start..key.end] }
 }
 
 pub struct KeyOrdering { ignored_keys: Vec<Pattern> }
@@ -91,7 +154,7 @@ pub fn KeyOrderingState.check(mut s: KeyOrderingState, o: KeyOrdering, v: View, 
 
 priv fn KeyOrderingState.check_key(mut s: KeyOrderingState, o: KeyOrdering, v: View,
     mut report: Report) fails { Crash } {
-    let .Some(token) = v.next else { return }
+    let .Some(token) = v.next() else { return }
     if s.stack.is_empty() { return }
     let last = s.stack.len() - 1
     if s.stack[last] is .Sequence { return }
@@ -103,7 +166,7 @@ priv fn KeyOrderingState.check_key(mut s: KeyOrderingState, o: KeyOrdering, v: V
         let is_bad = std.bytes.count_byte(key, 0) > 0 || std.bytes.count_byte(highest, 0) > 0
         if is_bad { fail Crash {} }
         if std.bytes.cmp(key, highest) == .Less {
-            report.add_at(token.start, with_value("wrong ordering of key ", key, " in mapping"))
+            report.add_about(token.start, "wrong ordering of key ", key, " in mapping")
             return
         }
     }

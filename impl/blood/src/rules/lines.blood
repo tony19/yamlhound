@@ -35,7 +35,12 @@ pub fn EmptyLines.check(o: EmptyLines, line: Line, mut report: Report) {
         max = o.max_end
     }
     if Wide.of(count) > max.value {
-        report.add(line.number, 1, "too many blank lines (${count} > ${max.to_text()})")
+        report.texts.push_str("too many blank lines (")
+        report.texts.push_i64(count)
+        report.texts.push_str(" > ")
+        max.push_to(mut report.texts)
+        report.texts.push(')')
+        report.finish(line.number, Wide.of(1))
     }
 }
 
@@ -54,8 +59,12 @@ pub fn LineLength.check(o: LineLength, line: Line, mut report: Report) fails { C
     if o.allow_non_breakable_words || o.allow_non_breakable_inline_mappings {
         if o.is_allowed(line)? { return }
     }
-    let text = "line too long (${length} > ${o.max.to_text()} characters)"
-    report.add_wide(line.number, o.max.value.add(Wide.of(1)), text)
+    report.texts.push_str("line too long (")
+    report.texts.push_i64(length)
+    report.texts.push_str(" > ")
+    o.max.push_to(mut report.texts)
+    report.texts.push_str(" characters)")
+    report.finish(line.number, o.max.value.add(Wide.of(1)))
 }
 
 priv fn LineLength.is_allowed(o: LineLength, line: Line) -> bool fails { Crash } {
@@ -81,13 +90,10 @@ priv fn has_unbreakable_value(line: Line) -> bool {
     let content = line.content()
     let bytes = content.to_vec()
     bytes.push(0)
-    let scanner = Scanner.new(Source.new(bytes, line.src.compat))
+    let scanned = scan(Source.new(bytes, line.src.compat))
     let in_mapping = false
     let after_colon = false
-    let index: u64 = 0
-    while true {
-        let found = scanner.token(index) ?? return false
-        let .Some(token) = found else { return false }
+    for token in scanned.tokens {
         if after_colon && token.kind == .Scalar {
             let value = char_offset(content, token.start.col.to_u64())
             return std.bytes.count_byte(content[value..], ' ') == 0
@@ -95,7 +101,6 @@ priv fn has_unbreakable_value(line: Line) -> bool {
         // The token after a colon isn't looked at again.
         after_colon = in_mapping && !after_colon && token.kind == .Value
         if token.kind == .BlockMappingStart { in_mapping = true }
-        index += 1
     }
     false
 }

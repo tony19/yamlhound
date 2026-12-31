@@ -12,7 +12,7 @@ pub struct Mark {
 
 pub fn Mark.at(m: Mark) -> u64 { m.pos.to_u64() }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Enum)
 pub enum Kind {
     StreamStart
     StreamEnd
@@ -37,6 +37,9 @@ pub enum Kind {
     /// Marks where a key may start in the scanner. It is never handed out.
     MaybeKey
 }
+
+/// A set of kinds is a number with one bit for each.
+pub fn Kind.bit(k: Kind) -> u32 { 1 << k.index().to_u32() }
 
 /// PyYAML's name for it, as in its messages.
 pub fn Kind.name(k: Kind) -> str {
@@ -90,17 +93,18 @@ pub struct Token {
     verbatim: bool = false
     /// The value has no characters.
     empty: bool = false
-    /// A block scalar that starts in column 0 (F13).
-    unindented: bool = false
     start: Mark
     end: Mark
-    /// Block scalars: the column where the content starts.
+    /// Block scalars: the column where the content starts. 0 is only possible in fixed mode (F13).
     indent: u32 = 0
 }
 
 pub fn Token.is_plain_scalar(t: Token) -> bool { t.kind is .Scalar && t.style is .Plain }
 
 pub fn Token.is_block_scalar(t: Token) -> bool { t.kind is .Scalar && t.style.is_block() }
+
+/// A block scalar that starts in column 0.
+pub fn Token.is_unindented(t: Token) -> bool { t.is_block_scalar() && t.indent == 0 }
 
 /// The name of an anchor or alias.
 pub fn Token.name(t: Token, src: [u8]) -> [u8] from { src } { src[t.start.at() + 1..t.end.at()] }
@@ -164,5 +168,5 @@ priv fn without_zeros(text: [u8]) -> [u8] from { text } {
 }
 
 test "tokens are small" {
-    assert std.mem.size_of<Token>() <= 36
+    assert std.mem.size_of<Token>() <= 32
 }

@@ -5,20 +5,24 @@ namespace yamlhound
 pub enum Format { Parsable, Standard, Colored, Github }
 
 /// Adds the problems of a file. `name` is in Python's form.
-pub fn write_problems(mut out: Vec<u8>, format: Format, name: [u8], problems: [Problem]) {
-    if problems.is_empty() { return }
+pub fn write_problems(mut out: Vec<u8>, format: Format, file: [u8], report: Report) {
+    if report.problems.is_empty() { return }
+    let name: Vec<u8> = []
+    push_output(mut name, file)
+    out.reserve(report.texts.len() + report.problems.len() * (name.len() + 40))
     match format {
         .Parsable => {}
         .Standard => push_heading(mut out, "", name, "")
         .Colored => push_heading(mut out, "\x1b[4m", name, "\x1b[0m")
         .Github => push_heading(mut out, "::group::", name, "")
     }
-    for problem in problems {
+    for problem in report.problems {
+        let text = report.text(problem)
         match format {
-            .Parsable => push_parsable(mut out, name, problem)
-            .Standard => push_standard(mut out, problem)
-            .Colored => push_colored(mut out, problem)
-            .Github => push_github(mut out, name, problem)
+            .Parsable => push_parsable(mut out, name, problem, text)
+            .Standard => push_standard(mut out, problem, text)
+            .Colored => push_colored(mut out, problem, text)
+            .Github => push_github(mut out, name, problem, text)
         }
         out.push('\n')
     }
@@ -31,7 +35,7 @@ pub fn write_problems(mut out: Vec<u8>, format: Format, name: [u8], problems: [P
 
 priv fn push_heading(mut out: Vec<u8>, before: str, name: [u8], after: str) {
     out.push_str(before)
-    push_output(mut out, name)
+    out.push_bytes(name)
     out.push_str(after)
     out.push('\n')
 }
@@ -55,29 +59,29 @@ priv fn pad(mut out: Vec<u8>, length: u64) {
     for _ in out.len()..std.num.max(out.len(), length) { out.push(' ') }
 }
 
-priv fn push_parsable(mut out: Vec<u8>, name: [u8], problem: Problem) {
-    push_output(mut out, name)
+priv fn push_parsable(mut out: Vec<u8>, name: [u8], problem: Problem, text: [u8]) {
+    out.push_bytes(name)
     out.push(':')
     push_place(mut out, problem, ":")
     out.push_str(": [")
     out.push_str(problem.level.name())
     out.push_str("] ")
-    push_output(mut out, problem.text)
+    push_output(mut out, text)
     push_rule(mut out, " (", problem, ")")
 }
 
-priv fn push_standard(mut out: Vec<u8>, problem: Problem) {
+priv fn push_standard(mut out: Vec<u8>, problem: Problem, text: [u8]) {
     let start = out.len()
     out.push_str("  ")
     push_place(mut out, problem, ":")
     pad(mut out, start + 12)
     out.push_str(problem.level.name())
     pad(mut out, start + 21)
-    push_output(mut out, problem.text)
+    push_output(mut out, text)
     push_rule(mut out, "  (", problem, ")")
 }
 
-priv fn push_colored(mut out: Vec<u8>, problem: Problem) {
+priv fn push_colored(mut out: Vec<u8>, problem: Problem, text: [u8]) {
     let start = out.len()
     out.push_str("  \x1b[2m")
     push_place(mut out, problem, ":")
@@ -87,20 +91,20 @@ priv fn push_colored(mut out: Vec<u8>, problem: Problem) {
     out.push_str(problem.level.name())
     out.push_str("\x1b[0m")
     pad(mut out, start + 38)
-    push_output(mut out, problem.text)
+    push_output(mut out, text)
     push_rule(mut out, "  \x1b[2m(", problem, ")\x1b[0m")
 }
 
-priv fn push_github(mut out: Vec<u8>, name: [u8], problem: Problem) {
+priv fn push_github(mut out: Vec<u8>, name: [u8], problem: Problem, text: [u8]) {
     out.push_str("::")
     out.push_str(problem.level.name())
     out.push_str(" file=")
-    push_output(mut out, name)
+    out.push_bytes(name)
     out.push_str(",line=")
     push_place(mut out, problem, ",col=")
     out.push_str("::")
     push_place(mut out, problem, ":")
     out.push(' ')
     push_rule(mut out, "[", problem, "] ")
-    push_output(mut out, problem.text)
+    push_output(mut out, text)
 }

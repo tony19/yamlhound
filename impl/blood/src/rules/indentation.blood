@@ -67,7 +67,7 @@ pub fn IndentationState.check(mut s: IndentationState, v: View, mut report: Repo
     s.step(v, mut report) catch {
         Stop.Crash => fail Crash {}
         Stop.Assertion => {
-            report.add_at(v.token.start, "cannot infer indentation: unexpected token")
+            report.add_at(v.token().start, "cannot infer indentation: unexpected token")
         }
     }
 }
@@ -101,7 +101,7 @@ priv fn IndentationState.learn(mut s: IndentationState, base: Wide, found: Wide)
 
 priv fn IndentationState.step(mut s: IndentationState, v: View, mut report: Report)
     fails { Stop } {
-    let token = v.token
+    let token = v.token()
     let is_visible = match token.kind {
         .StreamStart | .StreamEnd | .BlockEnd => false
         .Scalar => !token.empty
@@ -121,7 +121,7 @@ priv fn IndentationState.step(mut s: IndentationState, v: View, mut report: Repo
 /// Checks a token that comes first on its line.
 priv fn IndentationState.check_first(mut s: IndentationState, v: View, mut report: Report)
     fails { Stop } {
-    let token = v.token
+    let token = v.token()
     let found = column_of(token)
     let parent = s.parent(1)?
     let expected = parent.indent
@@ -131,18 +131,26 @@ priv fn IndentationState.check_first(mut s: IndentationState, v: View, mut repor
         expected = s.detect(expected, v.src, token)
     }
     if found == expected { return }
-    let text = if expected < Wide.of(0) {
-        "wrong indentation: expected at least ${token.start.col + 1}"
+    if expected < Wide.of(0) {
+        report.texts.push_str("wrong indentation: expected at least ")
+        report.texts.push_u64(token.start.col.to_u64() + 1)
     } else {
-        "wrong indentation: expected ${expected.to_text()} but found ${token.start.col}"
+        push_expected(mut report.texts, expected, token.start.col)
     }
-    report.add_at(token.start, text)
+    report.finish_at(token.start)
+}
+
+priv fn push_expected(mut out: Vec<u8>, expected: Wide, found: u32) {
+    out.push_str("wrong indentation: expected ")
+    expected.push_to(mut out)
+    out.push_str(" but found ")
+    out.push_u64(found.to_u64())
 }
 
 /// Checks the other lines of a scalar.
 priv fn IndentationState.check_scalar(mut s: IndentationState, v: View, mut report: Report)
     fails { Stop } {
-    let token = v.token
+    let token = v.token()
     if token.start.line == token.end.line { return }
     let bytes = v.src.bytes
     let end = token.end.at() - 1
@@ -161,8 +169,8 @@ priv fn IndentationState.check_scalar(mut s: IndentationState, v: View, mut repo
         let expected = first ?? s.expected_in_scalar(token, found)?
         first = .Some(expected)
         if found != expected {
-            let what = "wrong indentation: expected ${expected.to_text()} but found ${spaces}"
-            report.add(line, spaces + 1, what)
+            push_expected(mut report.texts, expected, spaces)
+            report.finish(line, Wide.of(spaces.to_i64() + 1))
         }
     }
 }
@@ -170,7 +178,7 @@ priv fn IndentationState.check_scalar(mut s: IndentationState, v: View, mut repo
 priv fn IndentationState.expected_in_scalar(mut s: IndentationState, token: Token, found: Wide)
     -> Wide fails { Stop } {
     let column = column_of(token)
-    if token.unindented { return Wide.of(0) }
+    if token.is_unindented() { return Wide.of(0) }
     if token.style.is_quoted() { return column.add(Wide.of(1)) }
     if !token.style.is_block() { return column }
     let parent = s.parent(1)?
@@ -192,7 +200,7 @@ priv fn IndentationState.expected_in_scalar(mut s: IndentationState, token: Toke
 
 /// Adds what the token opens. Returns the kind of the token that counts as the next one.
 priv fn IndentationState.enter(mut s: IndentationState, v: View) -> Kind fails { Stop } {
-    let token = v.token
+    let token = v.token()
     match token.kind {
         .BlockMappingStart => s.enter_block(v, .Key, .BlockMapping)?
         .BlockSequenceStart => s.enter_block(v, .BlockEntry, .BlockSequence)?
@@ -211,29 +219,29 @@ priv fn IndentationState.enter(mut s: IndentationState, v: View) -> Kind fails {
 
 priv fn IndentationState.enter_block(mut s: IndentationState, v: View, first: Kind, kind: Place)
     fails { Stop } {
-    let next = v.next ?? fail Stop.Assertion
-    if next.kind != first || next.start.line != v.token.start.line { fail Stop.Assertion }
-    s.push(kind, column_of(v.token))
+    let next = v.next() ?? fail Stop.Assertion
+    if next.kind != first || next.start.line != v.token().start.line { fail Stop.Assertion }
+    s.push(kind, column_of(v.token()))
 }
 
 priv fn IndentationState.enter_flow(mut s: IndentationState, v: View, kind: Place)
     fails { Stop } {
-    let next = v.next ?? fail Stop.Crash
+    let next = v.next() ?? fail Stop.Crash
     let line_indent = s.current_line_indent ?? fail Stop.Crash
-    let is_same_line = next.start.line == v.token.start.line
+    let is_same_line = next.start.line == v.token().start.line
     let indent = if is_same_line { column_of(next) } else { s.detect(line_indent, v.src, next) }
     s.stack.push(Parent { kind, indent, line_indent: .Some(line_indent) })
 }
 
 priv fn IndentationState.enter_entry(mut s: IndentationState, v: View) fails { Stop } {
     if v.next_kind() == .BlockEntry || v.next_kind() == .BlockEnd { return }
-    let column = column_of(v.token)
+    let column = column_of(v.token())
     // There is no start token for a sequence that isn't indented.
     if s.parent(1)?.kind != .BlockSequence {
         s.stack.push(Parent { kind: .BlockSequence, indent: column, implicit_sequence: true })
     }
-    let next = v.next ?? fail Stop.Crash
-    let is_near = next.start.line == v.token.end.line || next.start.col == v.token.start.col
+    let next = v.next() ?? fail Stop.Crash
+    let is_near = next.start.line == v.token().end.line || next.start.col == v.token().start.col
     let indent = if is_near { column_of(next) } else { s.detect(column, v.src, next) }
     s.push(.BlockEntry, indent)
 }
@@ -242,11 +250,11 @@ priv fn IndentationState.enter_entry(mut s: IndentationState, v: View) fails { S
 priv fn IndentationState.enter_value(mut s: IndentationState, v: View) -> Kind fails { Stop } {
     let key = s.parent(1)?
     if key.kind != .Key { fail Stop.Assertion }
-    let prev = v.prev ?? fail Stop.Crash
-    let next = v.next ?? fail Stop.Crash
+    let prev = v.prev() ?? fail Stop.Crash
+    let next = v.next() ?? fail Stop.Crash
     // An anchor or tag may be on the line before the value.
     if (next.kind == .Anchor || next.kind == .Tag) && next.start.line == prev.start.line {
-        let after = v.next_next ?? fail Stop.Crash
+        let after = v.next_next() ?? fail Stop.Crash
         if next.start.line < after.start.line { next = after }
     }
     if ends_value(next.kind) { return next.kind }

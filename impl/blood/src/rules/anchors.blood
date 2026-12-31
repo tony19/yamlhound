@@ -26,7 +26,7 @@ pub fn AnchorsState.new(hash_key: std.crypto.SipKey) -> AnchorsState {
 
 pub fn AnchorsState.check(mut s: AnchorsState, o: Anchors, v: View, mut report: Report) {
     if !o.forbid_undeclared && !o.forbid_duplicated && !o.forbid_unused { return }
-    let token = v.token
+    let token = v.token()
     let starts_document = token.kind == .DocumentStart || token.kind == .DocumentEnd
     if starts_document && !s.known.is_empty() {
         // Not `clear()`: that takes time for all the space that was ever used.
@@ -38,10 +38,10 @@ pub fn AnchorsState.check(mut s: AnchorsState, o: Anchors, v: View, mut report: 
     let found: Option<u64> = if name.is_empty() { .None } else { s.known.index_of_slice_opt(name) }
 
     if o.forbid_undeclared && is_alias && found.is_none() {
-        report.add_at(token.start, with_value("found undeclared alias ", name, ""))
+        report.add_about(token.start, "found undeclared alias ", name, "")
     }
     if o.forbid_duplicated && is_anchor && found.is_some() {
-        report.add_at(token.start, with_value("found duplicated anchor ", name, ""))
+        report.add_about(token.start, "found duplicated anchor ", name, "")
     }
     if o.forbid_unused {
         match v.next_kind() {
@@ -67,7 +67,6 @@ priv fn AnchorsState.report_unused(s: AnchorsState, mut report: Report) {
     let anchors = s.known.values_view()
     for i in 0..anchors.len() {
         if anchors[i].used { continue }
-        let text = with_value("found unused anchor ", s.known.keys_view()[i], "")
-        report.add_at(anchors[i].place, text)
+        report.add_about(anchors[i].place, "found unused anchor ", s.known.keys_view()[i], "")
     }
 }

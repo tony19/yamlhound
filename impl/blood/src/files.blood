@@ -25,11 +25,15 @@ pub fn read_file(path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { FatalError
     try {
         let fd = std.os.open_bytes(path, std.os.O_RDONLY, 0)?
         defer std.os.close(move fd) ?? ()
-        // The size, and room to notice the end, so that most files need only one buffer.
-        let size = std.sys.stat_size(fd.fstat()?)
-        let data = Vec.with_capacity<u8>(std.num.clamp(size, 0, 1 << 32).to_u64() + 1)
+        let stat = fd.fstat()?
+        let size = std.num.clamp(std.sys.stat_size(stat), 0, 1 << 32).to_u64()
+        let is_regular = std.sys.stat_mode(stat) & FILE_TYPE == REGULAR
+        // Room for one more byte, so that it shows whether the file ends where it should. If so, it
+        // needs no other read to find the end.
+        let data = Vec.with_capacity<u8>(size + 1)
         while data.read_from_fd(fd, if data.is_empty() { 1 } else { CHUNK })? > 0 {
             if data.len() / 2 > MAX_HALF_SIZE { fail std.os.Errno { code: std.os.EFBIG } }
+            if is_regular && data.len() == size { break }
         }
         data
     } catch {
@@ -99,33 +103,49 @@ pub fn join_path(folder: [u8], name: [u8]) -> Vec<u8> {
     path
 }
 
-/// Calls `found` for all files in a folder, in the order of Python's `os.walk`: first the files of a
-/// folder, then its subfolders, each in the order in which the system lists them. Links to folders
-/// aren't followed. Folders that can't be read are skipped.
-pub fn walk(root: [u8], found: [u8] -> ()) needs { std.os.Libc } {
-    let folders: Vec<Vec<u8>> = [root.to_vec()]
-    while folders.try_pop() is .Some(folder) {
+/// Finds all files in a folder, in the order of Python's `os.walk`: first the files of a folder, then
+/// its subfolders, each in the order in which the system lists them. Links to folders aren't followed.
+/// Folders that can't be read are skipped.
+pub struct Walk {
+    /// What is still to do, the next one last.
+    priv folders: Vec<Vec<u8>> = []
+    priv files: Vec<Vec<u8>> = []
+    /// For the system's lists of names.
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.zeroed(0)
+}
+
+/// Starts with a folder. Everything in the one before must have been found.
+pub fn Walk.start(mut w: Walk, root: [u8]) {
+    if w.buffer.len() == 0 { w.buffer = std.bytes.Bytes.zeroed(CHUNK) }
+    w.folders.push(root.to_vec())
+}
+
+pub fn Walk.next(mut w: Walk) -> Option<Vec<u8>> needs { std.os.Libc } {
+    while w.files.is_empty() {
+        let folder = w.folders.try_pop() ?? return .None
         let subfolders: Vec<Vec<u8>> = []
-        let files: Vec<Vec<u8>> = []
-        list_folder(folder, mut files, mut subfolders) ?? continue
-        for file in files { found(file) }
-        subfolders.reverse()
-        for subfolder in move subfolders { folders.push(subfolder) }
+        let is_listed = (try w.list(folder, mut subfolders)).is_ok()
+        if !is_listed {
+            w.files.clear()
+            subfolders.clear()
+        }
+        w.files.reverse()
+        while subfolders.try_pop() is .Some(subfolder) { w.folders.push(subfolder) }
     }
+    w.files.try_pop()
 }
 
 priv const ENTRY_UNKNOWN: u8 = 0
 priv const ENTRY_FOLDER: u8 = 4
 priv const ENTRY_LINK: u8 = 10
 
-priv fn list_folder(folder: [u8], mut files: Vec<Vec<u8>>, mut subfolders: Vec<Vec<u8>>)
+priv fn Walk.list(mut w: Walk, folder: [u8], mut subfolders: Vec<Vec<u8>>)
     needs { std.os.Libc } fails { std.os.Errno } {
     let dir = std.os.DirFd.open_dir_bytes(folder)?
     defer std.os.close(std.os.from_raw(std.os.DirFd.into_raw(move dir))) ?? ()
     let cursor = std.os.DirCursor.new()
-    let buffer = std.bytes.Bytes.zeroed(CHUNK)
-    while std.os.DirCursor.next(mut cursor, dir, mut buffer, CHUNK)? is .Some(entry) {
-        let path = join_path(folder, buffer.view_range(entry.name_off, entry.name_off + entry.name_len))
+    while std.os.DirCursor.next(mut cursor, dir, mut w.buffer, CHUNK)? is .Some(entry) {
+        let path = join_path(folder, w.buffer.view_range(entry.name_off, entry.name_off + entry.name_len))
         let kind = entry.dtype
         if kind == ENTRY_UNKNOWN {
             let mode = std.sys.stat_mode(std.os.lstat_bytes(path)?) & FILE_TYPE
@@ -134,7 +154,7 @@ priv fn list_folder(folder: [u8], mut files: Vec<Vec<u8>>, mut subfolders: Vec<V
         if kind == ENTRY_FOLDER {
             subfolders.push(path)
         } else if kind != ENTRY_LINK || !is_folder(path) {
-            files.push(path)
+            w.files.push(path)
         }
     }
 }
@@ -149,7 +169,9 @@ test "links in folders" {
         std.os.symlink("../a/x.yaml", "${root}/b/file.yaml")?
         std.os.symlink("nothing", "${root}/b/broken.yaml")?
         let found: Vec<str> = []
-        walk(std.bytes.of_str(root)) { path => found.push(path.to_str() ?? "?") }
+        let walk = Walk {}
+        walk.start(std.bytes.of_str(root))
+        while walk.next() is .Some(path) { found.push(path.to_str() ?? "?") }
         found.sort()
         let expected = "${root}/a/x.yaml ${root}/b/broken.yaml ${root}/b/file.yaml"
         assert std.text.join(found, " ") == expected

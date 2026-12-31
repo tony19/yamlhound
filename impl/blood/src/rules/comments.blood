@@ -13,8 +13,9 @@ pub fn Comments.check(o: Comments, c: Comment, mut report: Report) {
     if !min.is_unset() && c.is_inline() {
         let spaces = distance(c.src, c.before.end.at(), c.pos)
         if Wide.of(spaces) < min.value {
-            let text = "too few spaces before comment: expected ${min.to_text()}"
-            report.add(c.line, c.column, text)
+            report.texts.push_str("too few spaces before comment: expected ")
+            min.push_to(mut report.texts)
+            report.finish(c.line, Wide.of(c.column.to_i64()))
         }
     }
     if !o.require_starting_space { return }

@@ -4,16 +4,13 @@ namespace yamlhound
 priv fn first_scalar(yaml: str, compat: bool) -> str {
     let bytes = std.bytes.of_str(yaml)
     bytes.push(0)
-    let s = Scanner.new(Source.new(bytes, compat))
-    let index: u64 = 0
-    while (s.token(index) ?? .None) is .Some(token) {
-        if token.kind == .Scalar {
-            let scratch: Vec<u8> = []
-            let value = scalar_value(token, s.src, mut scratch)
-            assert value.is_empty() == token.empty
-            return std.bytes.to_str(value) ?? "?"
-        }
-        index += 1
+    let scanned = scan(Source.new(bytes, compat))
+    for token in scanned.tokens {
+        if token.kind != .Scalar { continue }
+        let scratch: Vec<u8> = []
+        let value = scalar_value(token, scanned.src, mut scratch)
+        assert value.is_empty() == token.empty
+        return std.bytes.to_str(value) ?? "?"
     }
     "none"
 }
