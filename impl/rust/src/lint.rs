@@ -1,0 +1,485 @@
+//! Checks one file: decides on the mode, runs the rules over tokens, comments and
+//! lines in the order in which yamllint does, and applies the comments that turn
+//! rules off.
+
+use std::borrow::Cow;
+
+use crate::config::Config;
+use crate::decode::{self, Encoding};
+use crate::parser::Parser;
+use crate::rules::{
+    Checker, Comment, CommentRule, Level, Line, LineRule, Problem, Report, RuleId, TokenRule, View,
+};
+use crate::scanner::{ErrorKind, Scanner, Source, SyntaxError, unacceptable};
+use crate::text;
+use crate::token::{Kind, Token};
+use crate::unicode;
+
+/// Returns the problems of a file in the order in which they are printed.
+pub fn lint(
+    data: Vec<u8>,
+    encoding: Option<Encoding>,
+    config: &Config,
+    path: &[u8],
+) -> Vec<Problem> {
+    let mut bytes = match decode::decode(data, encoding) {
+        Ok(text) => text,
+        Err(error) => {
+            let mut lines = error.before.split(|&b| b == b'\n');
+            let first = lines.next().unwrap_or_default();
+            if lines.next().is_some() && is_disable_file(first) {
+                return Vec::new();
+            }
+            let problem = format!("file is not valid {}", error.name);
+            return vec![problem_after(&error.before, config.compat, &problem)];
+        }
+    };
+    let first_line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+    if is_disable_file(first_line) {
+        return Vec::new();
+    }
+    if let Some((at, c)) = text::first_forbidden(&bytes, !config.compat) {
+        return vec![problem_after(&bytes[..at], config.compat, &unacceptable(c))];
+    }
+    bytes.push(0);
+
+    let (scanner, error) = check_syntax(Source::new(&bytes, config.compat));
+    let syntax_error = error.as_ref().map(syntax_problem);
+    if error.is_some_and(|e| e.kind == ErrorKind::Forbidden) {
+        return syntax_error.into_iter().collect();
+    }
+    let mut problems = Linter::new(config, path).run(scanner);
+    if let Some(syntax_error) = syntax_error {
+        insert_syntax_error(&mut problems, syntax_error);
+    }
+    problems
+}
+
+/// Checks the whole text. The scanner keeps the tokens for the linter.
+///
+/// A file that only passes with compat rules is linted with them (D1).
+fn check_syntax(src: Source) -> (Scanner, Option<SyntaxError>) {
+    let (scanner, error) = Parser::new(Scanner::new(src)).check();
+    let may_fall_back = error
+        .as_ref()
+        .is_some_and(|e| e.kind != ErrorKind::Forbidden);
+    if may_fall_back && !src.compat && text::first_forbidden(src.text(), false).is_none() {
+        let compat = Scanner::new(src.with_mode(true));
+        if let (compat, None) = Parser::new(compat).check() {
+            return (compat, None);
+        }
+    }
+    (scanner, error)
+}
+
+/// `^#\s*yamllint disable-file\s*$`
+fn is_disable_file(line: &[u8]) -> bool {
+    line.strip_prefix(b"#")
+        .and_then(|rest| text::trim_start(rest).strip_prefix(b"yamllint disable-file"))
+        .is_some_and(|rest| text::trim_start(rest).is_empty())
+}
+
+fn syntax_problem(error: &SyntaxError) -> Problem {
+    Problem {
+        line: error.line + 1,
+        column: i128::from(error.col) + 1,
+        level: Level::Error,
+        text: Cow::Owned([b"syntax error: ", &error.problem[..], b" (syntax)"].concat()),
+        rule: None,
+    }
+}
+
+/// The only problem of a file, at the place after `before` (D20).
+fn problem_after(before: &[u8], compat: bool, problem: &str) -> Problem {
+    let bytes = [before, b"\0"].concat();
+    let src = Source::new(&bytes, compat);
+    let (mut line, mut start, mut at) = (0, 0, 0);
+    while at < before.len() {
+        let length = src.line_break(at);
+        at += length.max(1);
+        if length > 0 {
+            line += 1;
+            start = at;
+        }
+    }
+    let last = &before[start..];
+    let marks = last.windows(3).filter(|w| *w == text::BOM).count();
+    syntax_problem(&SyntaxError {
+        line,
+        col: (text::char_count(last) - marks) as u32,
+        problem: problem.as_bytes().to_vec(),
+        kind: ErrorKind::Syntax,
+    })
+}
+
+/// Puts the syntax error before the first problem that isn't before it. That one
+/// is dropped, because it is probably about the same thing.
+fn insert_syntax_error(problems: &mut Vec<Problem>, error: Problem) {
+    let place = problems
+        .iter()
+        .position(|p| error.line <= p.line && error.column <= p.column);
+    match place {
+        Some(place) => problems[place] = error,
+        None => problems.push(error),
+    }
+}
+
+/// A rule for one file.
+struct Active<R> {
+    id: RuleId,
+    level: Level,
+    check: R,
+}
+
+struct Linter<'c> {
+    token_rules: Vec<Active<Box<dyn TokenRule + 'c>>>,
+    comment_rules: Vec<Active<Box<dyn CommentRule + 'c>>>,
+    line_rules: Vec<Active<Box<dyn LineRule + 'c>>>,
+    /// Sets of rules, see `RuleId::bit`.
+    enabled: u32,
+    disabled: u32,
+    disabled_for_line: u32,
+    disabled_for_next_line: u32,
+    problems: Vec<Problem>,
+    /// Where the problems of the current line start. Comments can still turn
+    /// them off.
+    line_start: usize,
+}
+
+impl<'c> Linter<'c> {
+    fn new(config: &'c Config, path: &'c [u8]) -> Self {
+        let mut linter = Linter {
+            token_rules: Vec::new(),
+            comment_rules: Vec::new(),
+            line_rules: Vec::new(),
+            enabled: 0,
+            disabled: 0,
+            disabled_for_line: 0,
+            disabled_for_next_line: 0,
+            problems: Vec::new(),
+            line_start: 0,
+        };
+        for rule in config.rules_for(path) {
+            let (id, level) = (rule.id, rule.level);
+            linter.enabled |= id.bit();
+            match rule.options.checker() {
+                Checker::Token(check) => linter.token_rules.push(Active { id, level, check }),
+                Checker::Comment(check) => linter.comment_rules.push(Active { id, level, check }),
+                Checker::Line(check) => linter.line_rules.push(Active { id, level, check }),
+            }
+        }
+        linter
+    }
+
+    /// Goes through the tokens until the first one that can't be scanned. A token
+    /// needs the next two as well.
+    fn run(mut self, mut scanner: Scanner) -> Vec<Problem> {
+        let src = scanner.src;
+        let mut lines = Lines::new(&src);
+        let mut prev = None;
+        let mut index = 0;
+        while let Ok(Some(token)) = scanner.token(index)
+            && let Ok(next) = scanner.token(index + 1)
+            && let Ok(next_next) = scanner.token(index + 2)
+        {
+            self.lines_before(token.start.line + 1, &mut lines);
+            self.check_token(&View {
+                src: &src,
+                token,
+                prev,
+                next,
+                next_next,
+            });
+            if let Some(next) = next {
+                self.check_comments(&src, token, next, &mut lines);
+            }
+            prev = Some(token);
+            index += 1;
+        }
+        self.lines_before(u32::MAX, &mut lines);
+        // What is left comes after the last line, and yamllint forgets it.
+        self.problems.truncate(self.line_start);
+        self.problems
+    }
+
+    /// Checks lines up to, but without, this one.
+    fn lines_before(&mut self, number: u32, lines: &mut Lines) {
+        while let Some(line) = lines.next_before(number) {
+            self.check_line(&line);
+        }
+    }
+
+    fn check_token(&mut self, view: &View) {
+        for rule in &mut self.token_rules {
+            let before = self.problems.len();
+            let mut report = Report {
+                problems: &mut self.problems,
+                rule: rule.id,
+                level: rule.level,
+            };
+            if rule.check.check(view, &mut report).is_err() {
+                self.problems.truncate(before);
+            }
+        }
+    }
+
+    fn check_line(&mut self, line: &Line) {
+        for rule in &self.line_rules {
+            let before = self.problems.len();
+            let mut report = Report {
+                problems: &mut self.problems,
+                rule: rule.id,
+                level: rule.level,
+            };
+            if rule.check.check(line, &mut report).is_err() {
+                self.problems.truncate(before);
+            }
+        }
+        // Everything about this line is known now.
+        let disabled = self.disabled | self.disabled_for_line;
+        if disabled != 0 {
+            let of_line = self.problems.split_off(self.line_start);
+            let is_enabled = |p: &Problem| p.rule.is_none_or(|rule| rule.bit() & disabled == 0);
+            self.problems.extend(of_line.into_iter().filter(is_enabled));
+        }
+        self.line_start = self.problems.len();
+        self.disabled_for_line = std::mem::take(&mut self.disabled_for_next_line);
+    }
+
+    /// Finds the comments between two tokens: one for each line with a `#`.
+    fn check_comments(&mut self, src: &Source, before: Token, after: Token, lines: &mut Lines) {
+        if before.end.line == after.start.line
+            && before.kind != Kind::StreamStart
+            && after.kind != Kind::StreamEnd
+        {
+            return;
+        }
+        let mut pos = before.end.at();
+        let gap = src.bytes.get(pos..after.start.at()).unwrap_or(&[]);
+        let mut column = before.end.col + 1;
+        let mut previous = None;
+        for (line, part) in (before.end.line + 1..).zip(gap.split(|&b| b == b'\n')) {
+            if let Some(hash) = part.iter().position(|&b| b == b'#') {
+                let comment = Comment {
+                    src,
+                    line,
+                    column: column + text::char_count(&part[..hash]) as u32,
+                    pos: pos + hash,
+                    before,
+                    after,
+                    previous,
+                };
+                self.lines_before(line, lines);
+                self.check_comment(&comment);
+                previous = Some((comment.column, comment.is_inline()));
+            }
+            pos += part.len() + 1;
+            column = 1;
+        }
+    }
+
+    fn check_comment(&mut self, comment: &Comment) {
+        for rule in &self.comment_rules {
+            let mut report = Report {
+                problems: &mut self.problems,
+                rule: rule.id,
+                level: rule.level,
+            };
+            rule.check.check(comment, &mut report);
+        }
+        let text = comment.text();
+        if let Some(rules) = directive(text, "# yamllint disable") {
+            self.disabled = match rules {
+                Some(rules) => self.disabled | rules & self.enabled,
+                None => self.enabled,
+            };
+        } else if let Some(rules) = directive(text, "# yamllint enable") {
+            self.disabled &= !rules.unwrap_or(u32::MAX);
+        } else if let Some(rules) = directive(text, "# yamllint disable-line") {
+            let disabled = if comment.is_inline() {
+                &mut self.disabled_for_line
+            } else {
+                &mut self.disabled_for_next_line
+            };
+            *disabled = match rules {
+                Some(rules) => *disabled | rules & self.enabled,
+                None => self.enabled,
+            };
+        }
+    }
+}
+
+/// Reads a comment like `# yamllint disable rule:colons rule:commas`. Returns the
+/// set of rules it names, or `Some(None)` if it names none, which means all.
+fn directive(comment: &[u8], start: &str) -> Option<Option<u32>> {
+    let mut rest = comment.strip_prefix(start.as_bytes())?;
+    let mut rules = None;
+    while let Some(after) = rest.strip_prefix(b" rule:") {
+        let mut end = 0;
+        while end < after.len() {
+            let (c, length) = text::char_at(after, end);
+            if unicode::is_space(c) {
+                break;
+            }
+            end += length;
+        }
+        if end == 0 {
+            return None;
+        }
+        let bit = RuleId::from_name(&after[..end]).map_or(0, RuleId::bit);
+        rules = Some(rules.unwrap_or(0) | bit);
+        rest = &after[end..];
+    }
+    text::trim_start(rest).is_empty().then_some(rules)
+}
+
+struct Lines<'a> {
+    src: &'a Source<'a>,
+    number: u32,
+    /// Start of the next line, or `None` after the last one.
+    start: Option<usize>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(src: &'a Source<'a>) -> Self {
+        Lines {
+            src,
+            number: 0,
+            start: Some(0),
+        }
+    }
+
+    /// The next line, if its number is lower than `limit`.
+    fn next_before(&mut self, limit: u32) -> Option<Line<'a>> {
+        if self.number + 1 >= limit {
+            return None;
+        }
+        let start = self.start?;
+        self.number += 1;
+        let text = self.src.text();
+        let length = text[start..].iter().position(|&b| b == b'\n');
+        let mut end = start + length.unwrap_or(text.len() - start);
+        self.start = length.map(|_| end + 1);
+        if length.is_some() && end > 0 && text[end - 1] == b'\r' {
+            end -= 1;
+        }
+        Some(Line {
+            src: self.src,
+            number: self.number,
+            start,
+            end,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Origin;
+
+    fn run(config: &str, text: &[u8]) -> Vec<String> {
+        let config = Config::load(Origin::Text(config.as_bytes()), None).unwrap();
+        let problems = lint(text.to_vec(), None, &config, b"");
+        let lines = problems.iter().map(|p| {
+            let text = String::from_utf8_lossy(&p.text);
+            format!("{}:{} {text}", p.line, p.column)
+        });
+        lines.collect()
+    }
+
+    const COLONS: &str = "rules: {colons: enable, trailing-spaces: enable}";
+
+    #[test]
+    fn directives() {
+        let colon = "too many spaces after colon";
+        for (text, lines) in [
+            ("a:  1\nb:  2\n", vec![1, 2]),
+            ("a:  1 # yamllint disable-line\nb:  2\n", vec![2]),
+            (
+                "# yamllint disable-line rule:colons\na:  1\nb:  2\n",
+                vec![3],
+            ),
+            ("# yamllint disable rule:commas\na:  1\n", vec![2]),
+            (
+                "a:  1\n# yamllint disable\nb:  2\n# yamllint enable\nc:  3\n",
+                vec![1, 5],
+            ),
+            ("# yamllint disable-lines\na:  1\n", vec![2]),
+            ("# yamllint disable rule:\na:  1\n", vec![2]),
+            ("# yamllint disable-file\na:  1\n", vec![]),
+            ("#yamllint disable-file \r\na:  1\n", vec![]),
+        ] {
+            let expected: Vec<_> = lines.iter().map(|l| format!("{l}:4 {colon}")).collect();
+            assert_eq!(run(COLONS, text.as_bytes()), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn syntax_error_replaces_problem() {
+        let text = b"a:  1\nb: c: \n";
+        assert_eq!(
+            run(COLONS, text),
+            [
+                "1:4 too many spaces after colon",
+                "2:5 syntax error: mapping values are not allowed here (syntax)",
+            ]
+        );
+    }
+
+    #[test]
+    fn indentation() {
+        let run = |options: &str, text: &str| {
+            run(
+                &format!("rules: {{indentation: {options}}}"),
+                text.as_bytes(),
+            )
+            .join("|")
+        };
+        assert_eq!(run("{}", "a:\n  - b\nc:\n  d: 1\n"), "");
+        assert_eq!(
+            run("{}", "a:\n  b: 1\nc:\n   d: 1\n"),
+            "4:4 wrong indentation: expected 2 but found 3"
+        );
+        assert_eq!(
+            run("{indent-sequences: false}", "a:\n  - b\n"),
+            "2:3 wrong indentation: expected 0 but found 2"
+        );
+        assert_eq!(
+            run(
+                "{spaces: 2, check-multi-line-strings: true}",
+                "a: >\n    b\n"
+            ),
+            "2:5 wrong indentation: expected 2 but found 4"
+        );
+        assert_eq!(run("{spaces: 2}", "[\n  a, {\n    b: c\n  }\n]\n"), "");
+    }
+
+    #[test]
+    fn falls_back_to_compat() {
+        let passes_only_in_compat = "a: 1\u{85}b:  2\n\n".as_bytes();
+        assert_eq!(run(COLONS, passes_only_in_compat).len(), 1);
+        assert!(run(COLONS, passes_only_in_compat)[0].starts_with("2:4 too many"));
+    }
+
+    #[test]
+    fn bad_input() {
+        let error = |text: &[u8]| run(COLONS, text).join("|");
+        let forbidden = "special characters are not allowed (syntax)";
+        assert_eq!(
+            error("a: 1\r\u{feff}b: \x07".as_bytes()),
+            format!("2:4 syntax error: unacceptable character #x0007: {forbidden}")
+        );
+        assert_eq!(
+            error(b"a:  1\nb: \x7f\n"),
+            format!("2:4 syntax error: unacceptable character #x007f: {forbidden}")
+        );
+        assert_eq!(
+            error(b"a:  1\nb: '\x7f'\n"),
+            "1:4 too many spaces after colon"
+        );
+        assert_eq!(
+            error(b"a\n\xff"),
+            "2:1 syntax error: file is not valid UTF-8 (syntax)"
+        );
+    }
+}

@@ -7,6 +7,9 @@ description = "A fast YAML linter, compatible with yamllint"
 repository = "https://github.com/tony19/yamlhound"
 publish = false
 
+[dependencies]
+regex = "=1.13.2"
+
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 
